@@ -1,0 +1,242 @@
+// Engine-browser guard state machine (browser-extension/engine-guard.js).
+//
+// The guard is the fail-closed half of the engine role: until the engine has
+// confirmed which pages this agent may use, every tab / cookie / fetch path
+// is refused (engine_unconfirmed); afterwards a tab outside the claimable set
+// is refused (not_agent_page). It is self-contained ESM, loaded here through a
+// data: URL so the extension folder needs no package.json.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const src = readFileSync(join(here, "../../browser-extension/engine-guard.js"), "utf8");
+const G = await import(`data:text/javascript;base64,${Buffer.from(src).toString("base64")}`);
+
+const ROLE = { role: "engine" };
+const HOST = {
+  hostBrowserId: "titan",
+  relayPort: 40123,
+  baseUrl: "http://host.test",
+  claimablePath: "/agent/claimable",
+  pagesPath: "/agent/pages",
+  showPath: "/agent/pages/{target_id}/show",
+};
+
+// targets: CDP page targets the fake browser has (tabId ↔ targetId).
+function makeEnv({ targets = [], claimable = null, ownerInput = {}, tokens = ["t1"] } = {}) {
+  const calls = { fetch: [], attach: [], exec: [], cookies: 0, update: [], remove: [] };
+  let engineUp = claimable !== null;
+  let set = claimable ?? [];
+  let owner = ownerInput;
+  let tokenIdx = 0;
+  const timers = [];
+  const chromeApi = {
+    debugger: {
+      getTargets: async () => targets.map(([tabId, id]) => ({ type: "page", tabId, id })),
+      attach: async (t) => calls.attach.push(t.tabId),
+    },
+    scripting: { executeScript: async (inj) => calls.exec.push(inj.target.tabId) },
+    cookies: { getAll: async () => (calls.cookies++, []) },
+    tabs: {
+      update: async (id) => calls.update.push(id),
+      remove: async (id) => calls.remove.push(id),
+    },
+  };
+  const fetchFn = async (url, init) => {
+    calls.fetch.push({ url, init });
+    if (url === "host.json") {
+      const token = tokens[Math.min(tokenIdx++, tokens.length - 1)];
+      return { ok: true, json: async () => ({ ...HOST, token }) };
+    }
+    if (!engineUp) throw new Error("connect ECONNREFUSED");
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ targets: set, owner_input: owner }),
+      text: async () => "",
+    };
+  };
+  const guard = G.createEngineGuard({
+    role: { ...ROLE },
+    chromeApi,
+    fetchFn,
+    hostUrl: "host.json",
+    retryMs: 500,
+    setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length),
+    clearTimer: () => {},
+  });
+  return {
+    guard,
+    chromeApi,
+    calls,
+    timers,
+    bringUp: (s, o = {}) => ((engineUp = true), (set = s), (owner = o)),
+  };
+}
+
+async function refusal(p) {
+  try {
+    await p;
+  } catch (e) {
+    return e;
+  }
+  assert.fail("expected a refusal");
+}
+
+test("no role → guard is off and allows everything", async () => {
+  const guard = G.createEngineGuard({
+    role: {},
+    chromeApi: {},
+    fetchFn: async () => assert.fail("must not fetch"),
+    hostUrl: "x",
+  });
+  assert.equal(guard.active, false);
+  assert.equal(guard.isConfirmed(), true);
+  assert.equal(guard.tabAllowed(123), true);
+  await guard.assertTab(123, "x");
+  assert.deepEqual(guard.wrapChromeApis({}), {});
+  assert.equal(guard.start(), undefined);
+});
+
+test("cold start is unconfirmed: tab, cookie and list paths refuse with engine_unconfirmed", async () => {
+  const { guard } = makeEnv({ targets: [[1, "A"]] });
+  assert.equal(guard.status().state, "unconfirmed");
+  assert.equal(guard.tabAllowed(1), false);
+  const e = await refusal(guard.assertTab(1, "click"));
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  assert.match(e.message, /not yet confirmed/);
+  assert.throws(() => guard.assertConfirmed("cookies"), (err) => err.code === G.ENGINE_UNCONFIRMED);
+});
+
+test("engine unreachable keeps refusing and retries every 500 ms with a clear reason", async () => {
+  const env = makeEnv({ targets: [[1, "A"]] });
+  await env.guard.start();
+  assert.equal(env.guard.status().state, "unconfirmed");
+  assert.match(env.guard.status().reason, /host application is not reachable/);
+  assert.equal(env.timers.length, 1);
+  assert.equal(env.timers[0].ms, 500);
+  // Second failed attempt schedules another retry.
+  await env.timers[0].fn();
+  assert.equal(env.timers.length, 2);
+  const e = await refusal(env.guard.assertTab(1, "snapshot"));
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  assert.match(e.message, /not reachable/);
+  // Engine comes up → the next retry confirms.
+  env.bringUp(["A"]);
+  await env.timers[1].fn();
+  assert.equal(env.guard.status().state, "confirmed");
+  await env.guard.assertTab(1, "snapshot");
+});
+
+test("host.json (token + endpoints) is read with no-store on every host call; token sent as Bearer", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"], tokens: ["first", "second"] });
+  await env.guard.refresh();
+  await env.guard.refresh();
+  const tokenReads = env.calls.fetch.filter((c) => c.url === "host.json");
+  assert.equal(tokenReads.length, 2);
+  for (const r of tokenReads) assert.equal(r.init.cache, "no-store");
+  const engineCalls = env.calls.fetch.filter((c) => c.url.startsWith("http://host.test"));
+  assert.equal(engineCalls[0].url, "http://host.test/agent/claimable");
+  assert.equal(engineCalls[0].init.headers.authorization, "Bearer first");
+  assert.equal(engineCalls[1].init.headers.authorization, "Bearer second");
+  assert.equal(engineCalls[0].init.cache, "no-store");
+});
+
+test("confirmed: claimable tabs pass, others refuse with not_agent_page", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "WATCH"]], claimable: ["A"] });
+  await env.guard.start();
+  await env.guard.assertTab(1, "click");
+  const e = await refusal(env.guard.assertTab(2, "click"));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  assert.match(e.message, /not one of your pages/);
+  assert.deepEqual(env.guard.allowedTabIds(), [1]);
+  assert.equal(env.guard.tabAllowed(2), false);
+});
+
+test("push update: added and revoked tabs reach the change hook at once", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A"] });
+  const changes = [];
+  let confirms = 0;
+  env.guard.onChange((d) => changes.push(d));
+  env.guard.onConfirm(() => confirms++);
+  await env.guard.start();
+  assert.equal(confirms, 1);
+  await env.guard.update({ targets: ["B"], owner_input: {} });
+  assert.equal(confirms, 1, "confirm hook fires once per worker life");
+  assert.deepEqual(changes.at(-1), { added: [2], removed: [1] });
+  const e = await refusal(env.guard.assertTab(1, "click"));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  await env.guard.assertTab(2, "click");
+});
+
+test("owner input seq is read per tab through its target", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"], ownerInput: { A: 3 } });
+  await env.guard.start();
+  assert.equal(env.guard.ownerSeq(1), 3);
+  await env.guard.update({ targets: ["A"], owner_input: { A: 5 } });
+  assert.equal(env.guard.ownerSeq(1), 5);
+  assert.equal(env.guard.ownerSeq(99), 0);
+});
+
+test("wrapped chrome APIs refuse event-driven paths outside the set", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "WATCH"]] });
+  const wrapped = env.guard.wrapChromeApis(env.chromeApi);
+  assert.deepEqual(Object.keys(wrapped).sort(), ["attach", "executeScript", "getAll", "remove", "update"]);
+  // Unconfirmed: even a would-be agent tab is refused.
+  let e = await refusal(env.chromeApi.debugger.attach({ tabId: 1 }, "1.3"));
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  e = await refusal(env.chromeApi.cookies.getAll({ url: "https://x.test" }));
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  env.bringUp(["A"]);
+  await env.guard.refresh();
+  await env.chromeApi.debugger.attach({ tabId: 1 }, "1.3");
+  await env.chromeApi.scripting.executeScript({ target: { tabId: 1 } });
+  await env.chromeApi.tabs.update(1, { url: "https://x.test" });
+  e = await refusal(env.chromeApi.debugger.attach({ tabId: 2 }, "1.3"));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  e = await refusal(env.chromeApi.scripting.executeScript({ target: { tabId: 2 } }));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  e = await refusal(env.chromeApi.tabs.remove([1, 2]));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  // tabs.update without a tab id (= "current tab") is never allowed.
+  e = await refusal(env.chromeApi.tabs.update({ url: "https://x.test" }));
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  assert.deepEqual(env.calls.attach, [1]);
+  assert.deepEqual(env.calls.exec, [1]);
+  assert.deepEqual(env.calls.update, [1]);
+  assert.deepEqual(env.calls.remove, []);
+});
+
+test("a page the engine just opened is mapped on demand", async () => {
+  const targets = [[1, "A"]];
+  const env = makeEnv({ targets, claimable: ["A"] });
+  await env.guard.start();
+  targets.push([7, "NEW"]);
+  env.bringUp(["A", "NEW"]);
+  assert.equal(await env.guard.tabOfTarget("NEW", 1000), 7);
+  await env.guard.assertTab(7, "click");
+});
+
+test("hostFetch substitutes {target_id} into showPath", async () => {
+  const env = makeEnv({ targets: [[1, "A/1"]], claimable: ["A/1"] });
+  await env.guard.hostFetch("showPath", { method: "POST" }, { target_id: "A/1" });
+  const call = env.calls.fetch.at(-1);
+  assert.equal(call.url, "http://host.test/agent/pages/A%2F1/show");
+  assert.equal(call.init.method, "POST");
+});
+
+test("validateHostConfig requires every host.json field", () => {
+  const ok = G.validateHostConfig({ ...HOST, token: "t", baseUrl: "http://h:1/" });
+  assert.equal(ok.baseUrl, "http://h:1");
+  assert.equal(ok.relayPort, 40123);
+  for (const k of ["token", "hostBrowserId", "baseUrl", "claimablePath", "pagesPath", "showPath", "relayPort"]) {
+    const bad = { ...HOST, token: "t" };
+    delete bad[k];
+    assert.throws(() => G.validateHostConfig(bad), new RegExp(k));
+  }
+  assert.throws(() => G.validateHostConfig({ ...HOST, token: "t", showPath: "/show" }), /target_id/);
+});

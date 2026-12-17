@@ -144,7 +144,7 @@ test("toolResult passthrough: { payload: <primitive> } stays as plain envelope",
 // ─── Automation-run `surface` member (buildSurface / AutomationSurface) ────
 //
 // Rides in-band as the RESERVED FIRST member of every tool result's JSON
-// object (registry.ts) so Earthling's engine/UI can coalesce consecutive
+// object (registry.ts) so a host UI can coalesce consecutive
 // automation calls into one run bubble. `toolResult`/`toolError` only attach
 // it when the caller passes an `action` — the registry wrappers always do;
 // omitting it here is the standalone test-harness convenience exercised by

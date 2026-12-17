@@ -9,22 +9,33 @@ import { registerTabTools } from "./tools/tabs";
 import { registerObserveTools } from "./tools/observe";
 import { registerInteractTools } from "./tools/interact";
 import { registerNetTools } from "./tools/net";
-import { BUILD_STAMP, SERVER_INSTRUCTIONS } from "./meta";
+import { BUILD_STAMP, serverInstructions } from "./meta";
 
 export interface BridgeOptions {
   agentLabel?: string;
   endpoint: { port: number; token: string };
   ensureDaemonFn: () => Promise<{ port: number; token: string }>;
+  /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID); absent = the user's Chrome only. */
+  hostBrowserId?: string;
+  replaceDaemonFn?: (
+    old: { port: number; token: string },
+    requestShutdown: () => Promise<void>,
+  ) => Promise<{ port: number; token: string }>;
+  takeOverPreVersionFn?: (old: { port: number; token: string }) => Promise<{ port: number; token: string }>;
 }
 
 async function buildServer(opts: BridgeOptions): Promise<{ server: McpServer; daemon: DaemonClient }> {
-  const daemon = new DaemonClient(opts.endpoint, opts.agentLabel, opts.ensureDaemonFn);
+  const daemon = new DaemonClient(opts.endpoint, opts.agentLabel, opts.ensureDaemonFn, {
+    hostBrowserId: opts.hostBrowserId,
+    replaceDaemonFn: opts.replaceDaemonFn,
+    takeOverPreVersionFn: opts.takeOverPreVersionFn,
+  });
   await daemon.connect();
   const session = new BridgeSession();
   const ctx = { daemon, session };
   const server = new McpServer(
     { name: "browser-automation-mcp", version: "0.1.0" },
-    { instructions: SERVER_INSTRUCTIONS },
+    { instructions: serverInstructions(!!opts.hostBrowserId) },
   );
   registerTabTools(server, ctx);
   registerObserveTools(server, ctx);

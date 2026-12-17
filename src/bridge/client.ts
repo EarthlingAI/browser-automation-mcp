@@ -4,6 +4,7 @@ import {
   BridgeRequest,
   BridgeResponse,
   BridgeTabMeta,
+  DAEMON_PROTOCOL_VERSION,
   DistributiveOmit,
   ExtCommand,
   TabId,
@@ -11,6 +12,24 @@ import {
 } from "../protocol";
 
 type Resolver = (m: BridgeResponse) => void;
+
+type Endpoint = { port: number; token: string };
+
+export interface DaemonClientOptions {
+  /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — unlocks this bridge's engine browser. */
+  hostBrowserId?: string;
+  /**
+   * Replace an older versioned daemon: given its endpoint and a function that
+   * asks it to shut down, return the new daemon's endpoint (spawn.ts::replaceDaemon).
+   */
+  replaceDaemonFn?: (old: Endpoint, requestShutdown: () => Promise<void>) => Promise<Endpoint>;
+  /**
+   * Take over a pre-version daemon (no shutdown request) and return the new
+   * daemon's endpoint (spawn.ts::takeOverPreVersionDaemon). Used only when
+   * this bridge has a host browser identity; throws to leave it alone.
+   */
+  takeOverPreVersionFn?: (old: Endpoint) => Promise<Endpoint>;
+}
 
 /**
  * Environment state as surfaced on a tool envelope: per-tab, tabId stamped so
@@ -58,14 +77,19 @@ export class DaemonClient {
    * shares that assumption, so this field does not break it further.
    */
   private pendingTab: BridgeTabMeta | undefined;
+  /**
+   * The connected daemon's protocol version; `null` for a pre-version daemon
+   * (answers subscribe without one). Such a daemon serves the user's Chrome
+   * exactly as before but knows nothing of engine browsers.
+   */
+  daemonProtocolVersion: number | null = null;
+  private replacing = false;
 
   constructor(
-    endpoint: { port: number; token: string },
+    endpoint: Endpoint,
     readonly agentLabel: string | undefined,
-    private readonly ensureDaemonFn: () => Promise<{
-      port: number;
-      token: string;
-    }>,
+    private readonly ensureDaemonFn: () => Promise<Endpoint>,
+    private readonly opts: DaemonClientOptions = {},
   ) {
     this._endpoint = endpoint;
     this.sessionId = randomBytes(8).toString("hex");
@@ -99,12 +123,77 @@ export class DaemonClient {
       this.socket!.once("error", reject);
     });
     this.connected = true;
-    await this.sendOnce({
+    const sub = (await this.sendOnce({
       type: "subscribe",
       sessionId: this.sessionId,
       agentLabel: this.agentLabel,
       token: this._endpoint.token,
-    });
+      protocolVersion: DAEMON_PROTOCOL_VERSION,
+      ...(this.opts.hostBrowserId ? { hostBrowserId: this.opts.hostBrowserId } : {}),
+    })) as { protocolVersion?: unknown } | undefined;
+    const v = sub?.protocolVersion;
+    this.daemonProtocolVersion = typeof v === "number" ? v : null;
+    if (this.daemonProtocolVersion === null) {
+      // Pre-version daemon: no shutdown request. Only a bridge with a host
+      // browser needs anything it lacks, so only such a bridge takes it over
+      // (OS-verified, see spawn.ts). If that is not possible it keeps serving
+      // the user's Chrome; engine-browser calls are refused clearly.
+      if (this.opts.hostBrowserId && this.opts.takeOverPreVersionFn && !this.replacing) {
+        await this.takeOverPreVersionDaemon();
+      } else {
+        console.error(
+          "[browser-automation-mcp] connected to a pre-version daemon; the engine browser is unavailable until that daemon is restarted",
+        );
+      }
+    } else if (
+      this.daemonProtocolVersion < DAEMON_PROTOCOL_VERSION &&
+      this.opts.replaceDaemonFn &&
+      !this.replacing
+    ) {
+      await this.replaceOlderDaemon();
+    }
+  }
+
+  /** Stop a pre-version daemon and reconnect to one from this build; on failure stay put. */
+  private async takeOverPreVersionDaemon(): Promise<void> {
+    this.replacing = true;
+    try {
+      const fresh = await this.opts.takeOverPreVersionFn!(this._endpoint);
+      this.close();
+      this._endpoint = fresh;
+      await this.connect();
+    } catch (err: any) {
+      console.error(
+        `[browser-automation-mcp] pre-version daemon kept (${err?.message ?? err}); the engine browser is unavailable until it restarts`,
+      );
+    } finally {
+      this.replacing = false;
+    }
+  }
+
+  /** Ask the older daemon to exit and reconnect to one from this build. */
+  private async replaceOlderDaemon(): Promise<void> {
+    this.replacing = true;
+    try {
+      const fresh = await this.opts.replaceDaemonFn!(this._endpoint, async () => {
+        await this.sendOnce({
+          type: "shutdown",
+          reason: `bridge protocol ${DAEMON_PROTOCOL_VERSION} replaces daemon protocol ${this.daemonProtocolVersion}`,
+        });
+      });
+      this.close();
+      this._endpoint = fresh;
+      await this.connect();
+    } catch (err: any) {
+      // The older daemon still serves every request after accepting a
+      // shutdown it did not complete (it refuses only a second shutdown), and
+      // replaceDaemon restored its endpoint, so stay on it.
+      console.error(
+        `[browser-automation-mcp] older daemon kept (${err?.message ?? err}); the engine browser is unavailable until it restarts`,
+      );
+    } finally {
+      this.replacing = false;
+    }
   }
 
   private handleData(chunk: Buffer): void {
@@ -129,6 +218,19 @@ export class DaemonClient {
 
   async send(req: DistributiveOmit<BridgeRequest, "id">): Promise<unknown> {
     if (!this.connected) await this.recover();
+    // A pre-version daemon ignores `browser` and would silently act on the
+    // user's Chrome — refuse an explicit engine request instead.
+    if (
+      this.daemonProtocolVersion === null &&
+      (req.type === "open_tab" || req.type === "list_tabs") &&
+      req.browser === "engine"
+    ) {
+      const e: any = new Error(
+        "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (engine or machine restart); until then use browser:\"chrome\"",
+      );
+      e.kind = "daemon_outdated";
+      throw e;
+    }
     try {
       return await this.sendOnce(req);
     } catch (err) {
@@ -169,11 +271,15 @@ export class DaemonClient {
   private noteEnv(tabId: TabId, env: TabEnvState | undefined): void {
     const prior = this.pendingEnv.get(tabId);
     const events = [...(prior?.events ?? []), ...(env?.events ?? [])];
-    if (!events.length && !env?.fileChooser && !env?.attachBlocked) {
+    // userActed is sticky across the hops of one tool call: the action hop
+    // reports it and the auto-snapshot hop that follows must not erase it.
+    const userActed = Boolean(prior?.userActed || env?.userActed);
+    if (!events.length && !env?.fileChooser && !env?.attachBlocked && !userActed) {
       this.pendingEnv.delete(tabId);
       return;
     }
     this.pendingEnv.set(tabId, {
+      ...(userActed ? { userActed: true } : {}),
       ...(events.length ? { events } : {}),
       ...(env?.fileChooser ? { fileChooser: env.fileChooser } : {}),
       ...(env?.attachBlocked ? { attachBlocked: env.attachBlocked } : {}),

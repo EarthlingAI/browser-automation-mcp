@@ -473,7 +473,7 @@
   //      `--agent <label>` flag. Used verbatim ("Tab controlled by Anjuman").
   //   2. `state.tabGroupBrand` — host brand stamped by the daemon from
   //      `BROWSER_EXTENSION_TAB_GROUP_LABEL`. Appended with " Agent" to read
-  //      grammatically ("Tab controlled by Earthling Agent"). Skipped when it
+  //      grammatically ("Tab controlled by Acme Agent"). Skipped when it
   //      equals the generic default so we don't end up saying "Automation Agent".
   //   3. `DEFAULT_AGENT_NAME` — generic fallback ("Tab controlled by Automation").
   function resolveActorName() {

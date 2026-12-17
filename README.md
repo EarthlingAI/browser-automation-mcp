@@ -49,11 +49,12 @@ All tools are prefixed `browser_*`. Action tools (any tool that mutates the page
 
 #### `browser_list_tabs` (read-only)
 
-List all open tabs across all browser windows. Returns `id`, `url`, `title`, `leasedBy`, `incognito`. Lease-free.
+List open tabs in every browser this session can reach (or one, with `browser`). Returns `id`, `url`, `title`, `leasedBy`, `incognito`, `browser`. In the engine browser only the pages this agent may use are listed. Lease-free.
 
-| Parameter | Type   | Default | Description                                       |
-| --------- | ------ | ------- | ------------------------------------------------- |
-| `query`   | string | —       | Substring filter on title/URL (case-insensitive). |
+| Parameter | Type   | Default  | Description                                       |
+| --------- | ------ | -------- | ------------------------------------------------- |
+| `query`   | string | —        | Substring filter on title/URL (case-insensitive). |
+| `browser` | enum   | —        | Narrow to `"chrome"` (the user's Chrome) or `"engine"` (a browser run by the host application). Omit for every reachable browser. See [Two browsers](#two-browsers). |
 
 #### `browser_open_tab`
 
@@ -64,9 +65,11 @@ Open a URL in a new tab and auto-claim the lease. Defaults to background — nev
 | `url`        | string  | —       | URL to open (validated).                                 |
 | `background` | boolean | `true`  | Open without raising the browser window or activating the tab. |
 | `windowId`   | int     | —       | Open the tab in this existing window (from `browser_list_tabs`) instead of the current one. |
-| `incognito`  | boolean | `false` | Open in an incognito window. Fails with an honest error if the extension isn't allowed in incognito (spanning mode can't script an incognito frame); the half-created window is removed, not leaked. |
+| `incognito`  | boolean | `false` | Open in an incognito window. Fails with an honest error if the extension isn't allowed in incognito (spanning mode can't script an incognito frame); the half-created window is removed, not leaked. The engine browser has no incognito. |
+| `browser`    | enum    | `"auto"` | `"chrome"` \| `"engine"` \| `"auto"` (chrome while its extension is connected, else engine). |
+| `show`       | boolean | `false` | Show the page to the user. Engine browser: shown in the host application's viewer without taking focus. Chrome: the tab opens active (same as `background:false`). At `auto`, `show:true` picks the engine browser when this bridge has one and it is connected, else Chrome. |
 
-Returns `{ id, url, title, navigated, settledAt, previousActiveTab, incognito }` — `navigated:false` signals the SPA dropped the requested URL to its root.
+Returns `{ id, url, title, browser, navigated, settledAt, previousActiveTab, incognito }` — `navigated:false` signals the SPA dropped the requested URL to its root. In the engine browser the host application opens the page (under its own tab cap) and the extension never calls `chrome.tabs.create`.
 
 #### `browser_close_tab`
 
@@ -107,10 +110,11 @@ One tool for the whole backgrounded-tab visibility spectrum, selected by an orde
 | `"background"` | Drop CDP focus-emulation; the tab returns to Chrome's natural background throttling (~0fps `requestAnimationFrame`). | No |
 | `"render"` (default) | Enable CDP focus-emulation so Chrome renders the tab as if visible+focused. Backgrounded canvas SPAs (Google Sheets, Figma, Miro) throttle `requestAnimationFrame` to ~0fps, so screenshots and on-screen selection/scroll/menu rendering can look stale even though the page's JS model stays live — this restores faithful rendering. A **rendering/visibility aid, NOT required for input**: synthetic events and ordinary actions reach the page regardless. | No |
 | `"foreground"` | Genuinely raise the browser window and activate the tab — **the only level that STEALS the user's focus**. Reserve for focus-dependent flows emulation can't satisfy: OS file pickers, clipboard-paste permission prompts, drag-and-drop, native `:focus`-gated UI. | Yes |
+| `"show"` | Let the user see the page. Engine browser: shown to the user in the host application's viewer without taking focus (`show_tab` → `showPath`). Chrome: identical to `"foreground"`. | Chrome only |
 
 | Parameter | Type | Default     | Description                                                                                       |
 | --------- | ---- | ----------- | ------------------------------------------------------------------------------------------------- |
-| `level`   | enum | `"render"`  | `"background"` \| `"render"` \| `"foreground"` — ordered visibility spectrum (see table above).   |
+| `level`   | enum | `"render"`  | `"background"` \| `"render"` \| `"foreground"` \| `"show"` — see table above.                    |
 | `tabId`   | int  | last leased | Tab id. Omit to use the current leased tab.                                                       |
 
 `"render"`/`"background"` return `{ focusEmulation: boolean }`. Enabling (`"render"`) keeps the debugger warm and re-asserts emulation on each subsequent action, so rendering stays live across an action sequence; `"background"` detaches the debugger promptly, dropping the tab straight back to Chrome's natural background throttling. Because emulation toggles the page's visibility/focus state (and the debugger detaches/re-attaches between actions), pages with visibility/focus-gated logic — analytics beacons, ad-refresh, autoplay-resume — may fire those handlers repeatedly while emulation is held.
@@ -501,6 +505,50 @@ Three processes for two reasons:
 
 The daemon auto-spawns from the first bridge that finds the port unbound. Authentication uses Origin-header gating: the daemon checks every WebSocket upgrade against `chrome-extension://<id>` (extension ID pinned by the CRX `key` in `manifest.json`). Browsers set `Origin` from the executing context and JS cannot override it — web pages cannot impersonate the extension, no user-visible token paste required.
 
+### Two browsers
+
+The same tools drive two kinds of browser:
+
+- **`chrome`** — the user's own Chrome with the installed extension, dialling the classic relay `ws://127.0.0.1:9223` (no query, or `?browser=chrome`). Unchanged.
+- **`engine:<hostBrowserId>`** — a browser run by the host application that embeds this server, loading a byte copy of `browser-extension/` plus the host-written files below. It dials the **host relay** (default `9224`, `BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT`) as `?browser=engine:<hostBrowserId>`. Only a versioned daemon opens that port, so an old daemon never answers a host browser, and a host browser can never replace the user's Chrome socket (each relay refuses the other kind at the upgrade; both are Origin-gated).
+
+A bridge reaches the host browser only when it runs with `BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID`; only then do the server instructions mention it.
+
+**Routing.** One socket per browser, replace-on-reconnect per browser. Tab ids stay numeric: chrome keeps its own ids, each host browser gets an index (hash of its id) and its ids are offset by `index × 10¹²` (`src/daemon/browsers.ts`). Commands route by tab id; results, events, popup env events and `previousActiveTab` are translated; every tab result carries `browser`. A bridge reaches `chrome` plus its own `engine:<hostBrowserId>` only — another host browser's tab is refused `not_agent_page` before any hop. `browser_list_tabs` lists every reachable connected browser unless narrowed. `browser_open_tab` at `auto` picks chrome while connected, else the host browser; with `show:true` it picks the host browser when connected. `browser_fetch`/`browser_cookies` go to the host browser when the session holds a host-browser tab on that host, else follow the auto rule. Disconnect errors are per browser.
+
+### Host browser contract
+
+What a host application provides to run its own browser through these tools:
+
+1. **Role file.** In its copy of `browser-extension/`, overwrite `engine-role.js` with `export default {role: "engine"};` (the checked-in stub is `export default {};`). Nothing else goes in it.
+2. **`host.json`** beside it — read by the worker at runtime with `cache:"no-store"` on every host call, never imported:
+
+   ```json
+   {
+     "token": "<bearer token for the host API>",
+     "hostBrowserId": "<identity; the bridge sets the same in BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID>",
+     "relayPort": 9224,
+     "baseUrl": "http://127.0.0.1:<port>",
+     "claimablePath": "/…/claimable",
+     "pagesPath": "/…/pages",
+     "showPath": "/…/pages/{target_id}/show"
+   }
+   ```
+3. **Endpoints** (all with `Authorization: Bearer <token>`):
+   - `GET {baseUrl}{claimablePath}` → `{"targets": ["<CDP targetId>", …], "owner_input": {"<targetId>": <int seq>}}` — the pages this agent may use, and per page a sequence that advances whenever the user gives input through the host's viewer.
+   - `POST {baseUrl}{pagesPath}` `{"url", "show"}` → `{"target_id"}` — the host opens the page (under its own tab cap) and makes it claimable before replying; the extension never calls `chrome.tabs.create` there.
+   - `POST {baseUrl}{showPath}` (`{target_id}` substituted) — show a held page in the host's viewer without taking focus.
+4. **Push.** The host may attach to the extension's service worker over CDP and evaluate `globalThis.__browserAutomationHost.update({targets, owner_input})` (same shape); changes take effect at once.
+
+**Guard** (`browser-extension/engine-guard.js`). At every worker start the guard is *unconfirmed*: every command touching a tab, the tab list, cookies, fetch or the network log is refused `engine_unconfirmed` (retrying every 500 ms while the host is unreachable); once confirmed, a tab outside the set is refused `not_agent_page`. Besides the dispatcher gate, `chrome.debugger.attach`, `chrome.scripting.executeScript`, `chrome.cookies.getAll`, `chrome.tabs.update` and `chrome.tabs.remove` are wrapped at worker evaluation, so event paths (debugger re-attach, popup net, indicator injection) are refused too. No global `webRequest` listener in engine role: one listener filtered to each claimed tab, added on claim and removed on release/revocation. Tab lists and events show only claimable pages; a page leaving the set is detached (whenever a debugger session exists or is being established) and reported closed, which drops its lease. A pop-up from a held tab is auto-leased when the host adopts it, at once or a moment later. `browser_cookies`/`browser_fetch` serve only the origins of tabs the agent holds (`not_agent_origin`; a redirect off them is refused).
+
+**User activity.** While a page's `owner_input` sequence is ahead of its value at the agent's claim or last tree snapshot, every response for the tab carries `environment.userActed: true` (OR-accumulated across one tool call's hops). The agent is never refused because the user is using the page.
+
+**Daemon versioning.** `subscribe` carries `protocolVersion` (`DAEMON_PROTOCOL_VERSION`) and `hostBrowserId`; a versioned daemon answers with its own version. A newer daemon keeps serving older bridges (no version → chrome only, the old wire shapes) and the installed Chrome extension unchanged.
+
+- *Older versioned daemon* — the bridge replaces it (`spawn.ts::replaceDaemon`): takes `daemon.lock` first (so every bridge that loses its socket waits rather than respawning an old build), sends `shutdown` (honoured only from a strictly newer subscribed bridge), unlinks the endpoint files, waits up to 10 s for the port to close and spawns its own. If the port stays open it restores the endpoint files, releases the lock and leaves the old daemon running.
+- *Pre-version daemon* (answers subscribe with no version, has no shutdown request) — only a bridge with a host browser identity takes it over (`spawn.ts::takeOverPreVersionDaemon`). Proven first: it accepted our runtime-dir token and answered without a version. Then: take the lock, unlink the endpoint files, find the pid LISTENING on that TCP port from the OS (`netstat -ano` on Windows; `lsof`, or `ss` on Linux), require `--daemon` on its command line (PowerShell CIM / `/proc` / `ps`), terminate it, wait for the port to close, spawn, and journal `daemon_takeover` in `liveness.jsonl`. If any lookup or check fails it leaves the old daemon alone, restores the endpoint files, and the bridge refuses `browser:"engine"` with `daemon_outdated` until that daemon restarts.
+
 ### File tree
 
 ```
@@ -510,8 +558,10 @@ browser-automation-mcp/
 │   ├── protocol.ts           # Wire types shared by daemon, bridge, extension (BridgeRequest, ExtCommand, etc.)
 │   ├── test-exports.ts       # Re-exports a subset of internals for the test harness only
 │   ├── daemon/
-│   │   ├── server.ts         # WebSocket + bridge TCP server + command router + per-tab env routing + liveness journal
-│   │   ├── spawn.ts          # Race-safe daemon spawn (shared by startup + recovery)
+│   │   ├── server.ts         # Two WebSocket relays (chrome + engine) + bridge TCP server + per-browser command router + per-tab env routing + liveness journal + versioned shutdown
+│   │   ├── browsers.ts       # Pure multi-browser helpers — browser keys, tab-id namespacing, reachability, auto rule, result/env id translation
+│   │   ├── spawn.ts          # Race-safe daemon spawn (shared by startup + recovery) + replaceDaemon (older versioned) + takeOverPreVersionDaemon
+│   │   ├── takeover.ts       # OS lookups for the pre-version takeover — listening pid by port, process command line (no dependencies)
 │   │   ├── leases.ts         # TabLeaseManager — per-tab single-holder claim/release
 │   │   └── timeouts.ts       # Pure helper inferring per-command extension-RPC watchdog (wait_for honours its own timeout + 5s; fast action kinds — click/click_xy/draw/type/select_option/hover/scroll/press_key/drag/drop/resolve_ref — get a 10s budget; evaluate with an explicit timeout widens to timeout+5s; everything else gets 30s)
 │   ├── bridge/
@@ -539,7 +589,9 @@ browser-automation-mcp/
 │       └── ref.ts            # Ref-grammar chokepoint — parseRef/formatRef/compareRefs (bare-numeric main-frame refs + cross-origin fN:localId refs)
 ├── browser-extension/
 │   ├── manifest.json         # MV3 — CRX key pinned for stable ID, alarms permission for keepalive
-│   ├── background.js         # Service worker — WS client, chrome.* glue, settle observers, screenshot resize
+│   ├── background.js         # Service worker — WS client, chrome.* glue, settle observers, screenshot resize, engine-role integration
+│   ├── engine-guard.js       # Engine-role fail-closed guard — claimable set, chrome API wrapping, host.json + host HTTP (self-contained, unit-tested)
+│   ├── engine-role.js        # Role stub (`export default {}`) — a host application overwrites it in its own copy
 │   ├── inject/
 │   │   ├── helpers.js        # In-page a11y walker + interaction primitives (versioned via HELPERS_VERSION)
 │   │   └── indicator.js      # In-page "agent is acting on this tab" indicator
@@ -554,6 +606,8 @@ browser-automation-mcp/
     │   └── snapshot-harness.mjs   # Replays fixtures through the pruner + serializer, compares against baseline/
     └── tests/
         ├── annotations.test.mjs       # Sweep test for tool annotation policy
+        ├── daemon-routing.test.mjs    # Multi-browser routing, id namespacing, reach, versioned shutdown, replaceDaemon (incl. an old-build bridge reconnecting mid-replacement), pre-version takeover with OS lookups (real daemons on ephemeral ports)
+        ├── engine-guard.test.mjs      # Engine-role guard state machine (unconfirmed → confirmed, retries, refusal codes, API wrapping, host.json, user input seq)
         ├── coerce.test.mjs            # Schema coercion (stringified numbers/booleans/arrays)
         ├── envelope.test.mjs          # toolResult / toolError envelope shape (incl. mixed image+text content)
         ├── environment-contract.test.mjs # Black-box env-field contract (event stamping on success+error, consume-once, targetless upload validation, snapshot NOTE leads)
@@ -723,7 +777,7 @@ Tool responses are lean single-line JSON. List-style tools (`browser_list_tabs`,
 
 ### Automation-run surface member (reserved first member)
 
-Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI (e.g. Earthling) reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in Chrome · example.com · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
+Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in Chrome · example.com · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
 
 ```jsonc
 {
@@ -740,7 +794,7 @@ Every tool result's JSON object — success **and** error — begins with a rese
 }
 ```
 
-- `action` is fixed per tool definition (owner: Earthling engine `engine/agent/tooling.py`; the MCP mirrors those literals).
+- `action` is fixed per tool definition (owned by the host application that consumes the surface; the MCP mirrors those literals).
 - `target`/`title` come from the acted tab (the daemon stamps them onto its `exec` response from `tabsCache`). Tools that do no `exec` — `browser_list_tabs`, `browser_open_tab`, `browser_close_tab`, `browser_switch_tab`, `browser_release_tab`, `browser_fetch`, `browser_cookies` — omit them.
 - `screenshot` is the absolute file path (never a data URL) and appears only when `save_to_path` actually wrote a file.
 - Optional keys are omitted rather than sent null/empty. When a payload is a primitive or array, it is wrapped under `result` so the `surface` member always leads an object.
@@ -878,7 +932,9 @@ The hint is a single universal string — the same message covers SW idle-death,
 | `MCP_HTTP_PORT`                       | (required for http)                                           | Port for HTTP transport.                                                                     |
 | `BROWSER_AUTOMATION_MCP_RUNTIME_DIR`  | OS state dir (see below)                                      | Override runtime-files location (`daemon.port`, `daemon.log`, `subscribe.token`).            |
 | `BROWSER_AUTOMATION_MCP_OUTPUTS_DIR`  | `<runtime_dir>/outputs/` then `<cwd>/outputs/browser/`        | Override where `save_to_path` writes screenshots. Takes priority over the runtime-dir / cwd fallbacks. |
-| `BROWSER_AUTOMATION_MCP_RELAY_PORT`   | `9223`                                                        | Override the daemon ↔ extension WebSocket port. **Also update `DAEMON_URL` in `browser-extension/background.js` if you change this** — the unpacked extension cannot read process env vars. |
+| `BROWSER_AUTOMATION_MCP_RELAY_PORT`   | `9223`                                                        | Override the daemon ↔ extension WebSocket port. **Also update the chrome URL in `daemonUrl()` in `browser-extension/background.js` if you change this** — the unpacked extension cannot read process env vars. |
+| `BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT` | `9224`                                                   | Daemon: port host-browser extensions dial (`?browser=engine:<hostBrowserId>`). The host writes the same port into its copy's `host.json` (`relayPort`). |
+| `BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID` | —                                                          | Bridge only: the host browser identity, unlocking `engine:<id>` and the two-browser server instructions. Absent = the user's Chrome only. |
 | `BROWSER_EXTENSION_TAB_GROUP_LABEL`   | `Automation`                                                  | Brand prefix used in the Chrome tab-group title when an agent claims a tab (e.g. `"Acme — Alice"`). Daemon reads at startup and stamps it onto every `IndicatorState`, so the same generic MCP can ship under host-specific branding without forking the extension. |
 | `MCP_HOST_DISPATCHER`                 | (injected by host)                                            | Host's MCP dispatcher — a plain executable path or a JSON argv prefix (leading `[`) — used for daemon re-exec when the entry isn't on disk. |
 
@@ -897,7 +953,7 @@ npm test                   # node --test scripts/tests/*.test.mjs
 npm run dev                # esbuild watch mode (main bundle only)
 ```
 
-The test harness imports from `dist/test-exports.mjs`, so run `npm run build` once before `npm test`. Tests cover pruner heuristics (including viewportOnly auto-fallback, total_candidates surfacing, and the Round 7 philosophy flip — named-landmark widening, within-budget no-drop, score-only-reordering, and the loud over-limit `meta.notice`), the ref registry (non-evicting resolution, tab-change reset, and the `resolve_ref` liveness probe in `execOnLeasedTab`), envelope shape (including the mixed image+text content array), schema coercion, build fingerprint, annotation policy, daemon watchdog inference, the `browser_evaluate` primitive-wrap regression, the unified-capture two-hop topology (`snapshot_capture` + `annotate_image`), the tri-state screenshot mode (`"off"` → no image, `"annotated"` → 2 hops, `"raw"` → 1 hop with raw bytes, plus defense-in-depth for `"annotated"` + `withTree:false`), the annotation scale formula (`scaleX = imgW / cssViewport.w`, pixel-accurate across the DPR × maxWidth matrix), `save_to_path` resolution (format-from-extension inference, unknown-extension rejection, outputs_dir precedence, traversal rejection, non-fatal save errors), `replaySnapshot` (visual params replayed; `save_to_path` never replayed), `computeDrawStroke` (containment-based parent-bbox suppression), the visual-constants contract, the compact-outline serializer (`serialize.test.mjs` — grammar shape and content: flags, value, values-collapse, whitespace-collapse, quote-escape, nesting, synthetic-root) and the `meta.notice` inlining (`NOTE:` first line), and the diff serializer (`diff.test.mjs` — added/removed/changed classification, `Δ`-header counts, multi-field transitions, no-changes case, synthetic-root skip, numeric-ref sort) plus its auto-snapshot integration (`replay.test.mjs` — diff on the second snapshot of a tab, full fallback when there's no prior / a cross-tab prior / an oversized diff, and explicit-snapshot-always-full), and the CP6 parity tools (`fill_form.test.mjs` — bridge-side type/select_option/click sequencing, default kind, value validation; `resize.test.mjs` — resize ExtCommand forwarding + leased-tab fallback), and the CP7 drag-and-drop parity tools (`drag.test.mjs` — single `drag` ExtCommand forwarding, mechanism passthrough, target-ref validation; `drop.test.mjs` — file-payload read off disk + `drop` ExtCommand forwarding, missing-file rejection), and the CP8 dialog parity tool (`handle_dialog.test.mjs` — arm forwards a single `handle_dialog` ExtCommand carrying disposition/promptText/lifetime, clear forwards `{clear:true}`, default lifetime is `"one_shot"`, xor validation rejects both/neither before any daemon hop, leased-tab fallback when `tabId` is omitted, sticky-lifetime passthrough, promptText-on-dismiss permissive forwarding), and the CP9 fast-action timeout policy (`timeout.test.mjs` — synthetic-event action kinds — click/type/select_option/hover/scroll/press_key/drag/drop/resolve_ref — get the 10 s budget; navigate/evaluate/upload/snapshot_capture/CDP-glue commands stay on the 30 s default; wait_for still adds the 5 s buffer to the caller timeout), and the trusted CDP coordinate-input tools (`click_xy.test.mjs` — `browser_click_xy` coordinate forwarding, the last-snapshot viewport bounds check with its actionable error, best-effort pass-through when no viewport is known yet, `browser_click(trusted:true)` ref→rect-centre resolution into a `click_xy` command, the rect-less-ref error, and `browser_press_key(trusted)` flag passthrough; `draw.test.mjs` — `browser_draw` point-list forwarding and per-point bounds check), and the ref-grammar chokepoint (`ref.test.mjs` — `parseRef`/`formatRef` round-trip for bare-numeric main-frame refs and cross-origin `fN:localId` refs, and `compareRefs`'s NaN-safe (frameId, localId) tuple order; `diff.test.mjs` also pins that the diff serializer sorts mixed main-frame + `fN:` refs deterministically), and the Phase 4b cross-origin descent surface (`serialize.test.mjs`/`prune.test.mjs` — the `frameDescended` field passes through the pruner without leaking `crossOrigin`, the spliced `fN:` child survives, and the serializer renders `[cross-origin frame — descended]` with `crossOrigin` taking precedence if both are stale-set; `replay.test.mjs` — `includeCrossOriginFrames` is replayed onto the auto-snapshot `snapshot_capture` hop and stays off unless opted in), and the environment-awareness contract (`environment-contract.test.mjs` — black-box against the behavioural invariants: env stamped verbatim on success AND error envelopes, lean omission when empty, consume-once drain, non-object results wrapped as `{result, environment}`, per-tab `EnvReport` array form, targetless-upload validation (absolute-path requirement, stat-validated files, batch poisoning, paths-not-bytes on the wire), and the snapshot `NOTE:` leads for standing `fileChooser`/`attachBlocked` states), and the lease-free data-primitive contract (`net-contract.test.mjs` — `browser_fetch` schema bounds re-parsed from the registered `inputSchema` (timeout 1…300000, credentials enum, method/GET default, `max_inline_bytes` ≥0, absolute-URL requirement), the save-offload handler contract (auto-named `.txt`/`.bin`, `previewTruncated` vs the SW's own `truncated`, full body on disk, base64 preview cut on a 4-char quantum, non-fatal `fetchError`, lease-free wire shape), and `browser_cookies`'s url|domain requirement + wire filter forwarding) — 269 cases total. All tests run without standing up the daemon or extension; they exercise pure helpers.
+The test harness imports from `dist/test-exports.mjs`, so run `npm run build` once before `npm test`. Tests cover pruner heuristics (including viewportOnly auto-fallback, total_candidates surfacing, and the Round 7 philosophy flip — named-landmark widening, within-budget no-drop, score-only-reordering, and the loud over-limit `meta.notice`), the ref registry (non-evicting resolution, tab-change reset, and the `resolve_ref` liveness probe in `execOnLeasedTab`), envelope shape (including the mixed image+text content array), schema coercion, build fingerprint, annotation policy, daemon watchdog inference, the `browser_evaluate` primitive-wrap regression, the unified-capture two-hop topology (`snapshot_capture` + `annotate_image`), the tri-state screenshot mode (`"off"` → no image, `"annotated"` → 2 hops, `"raw"` → 1 hop with raw bytes, plus defense-in-depth for `"annotated"` + `withTree:false`), the annotation scale formula (`scaleX = imgW / cssViewport.w`, pixel-accurate across the DPR × maxWidth matrix), `save_to_path` resolution (format-from-extension inference, unknown-extension rejection, outputs_dir precedence, traversal rejection, non-fatal save errors), `replaySnapshot` (visual params replayed; `save_to_path` never replayed), `computeDrawStroke` (containment-based parent-bbox suppression), the visual-constants contract, the compact-outline serializer (`serialize.test.mjs` — grammar shape and content: flags, value, values-collapse, whitespace-collapse, quote-escape, nesting, synthetic-root) and the `meta.notice` inlining (`NOTE:` first line), and the diff serializer (`diff.test.mjs` — added/removed/changed classification, `Δ`-header counts, multi-field transitions, no-changes case, synthetic-root skip, numeric-ref sort) plus its auto-snapshot integration (`replay.test.mjs` — diff on the second snapshot of a tab, full fallback when there's no prior / a cross-tab prior / an oversized diff, and explicit-snapshot-always-full), and the CP6 parity tools (`fill_form.test.mjs` — bridge-side type/select_option/click sequencing, default kind, value validation; `resize.test.mjs` — resize ExtCommand forwarding + leased-tab fallback), and the CP7 drag-and-drop parity tools (`drag.test.mjs` — single `drag` ExtCommand forwarding, mechanism passthrough, target-ref validation; `drop.test.mjs` — file-payload read off disk + `drop` ExtCommand forwarding, missing-file rejection), and the CP8 dialog parity tool (`handle_dialog.test.mjs` — arm forwards a single `handle_dialog` ExtCommand carrying disposition/promptText/lifetime, clear forwards `{clear:true}`, default lifetime is `"one_shot"`, xor validation rejects both/neither before any daemon hop, leased-tab fallback when `tabId` is omitted, sticky-lifetime passthrough, promptText-on-dismiss permissive forwarding), and the CP9 fast-action timeout policy (`timeout.test.mjs` — synthetic-event action kinds — click/type/select_option/hover/scroll/press_key/drag/drop/resolve_ref — get the 10 s budget; navigate/evaluate/upload/snapshot_capture/CDP-glue commands stay on the 30 s default; wait_for still adds the 5 s buffer to the caller timeout), and the trusted CDP coordinate-input tools (`click_xy.test.mjs` — `browser_click_xy` coordinate forwarding, the last-snapshot viewport bounds check with its actionable error, best-effort pass-through when no viewport is known yet, `browser_click(trusted:true)` ref→rect-centre resolution into a `click_xy` command, the rect-less-ref error, and `browser_press_key(trusted)` flag passthrough; `draw.test.mjs` — `browser_draw` point-list forwarding and per-point bounds check), and the ref-grammar chokepoint (`ref.test.mjs` — `parseRef`/`formatRef` round-trip for bare-numeric main-frame refs and cross-origin `fN:localId` refs, and `compareRefs`'s NaN-safe (frameId, localId) tuple order; `diff.test.mjs` also pins that the diff serializer sorts mixed main-frame + `fN:` refs deterministically), and the Phase 4b cross-origin descent surface (`serialize.test.mjs`/`prune.test.mjs` — the `frameDescended` field passes through the pruner without leaking `crossOrigin`, the spliced `fN:` child survives, and the serializer renders `[cross-origin frame — descended]` with `crossOrigin` taking precedence if both are stale-set; `replay.test.mjs` — `includeCrossOriginFrames` is replayed onto the auto-snapshot `snapshot_capture` hop and stays off unless opted in), and the environment-awareness contract (`environment-contract.test.mjs` — black-box against the behavioural invariants: env stamped verbatim on success AND error envelopes, lean omission when empty, consume-once drain, non-object results wrapped as `{result, environment}`, per-tab `EnvReport` array form, targetless-upload validation (absolute-path requirement, stat-validated files, batch poisoning, paths-not-bytes on the wire), and the snapshot `NOTE:` leads for standing `fileChooser`/`attachBlocked` states), and the lease-free data-primitive contract (`net-contract.test.mjs` — `browser_fetch` schema bounds re-parsed from the registered `inputSchema` (timeout 1…300000, credentials enum, method/GET default, `max_inline_bytes` ≥0, absolute-URL requirement), the save-offload handler contract (auto-named `.txt`/`.bin`, `previewTruncated` vs the SW's own `truncated`, full body on disk, base64 preview cut on a 4-char quantum, non-fatal `fetchError`, lease-free wire shape), and `browser_cookies`'s url|domain requirement + wire filter forwarding) , plus the multi-browser daemon (`daemon-routing.test.mjs`) and the engine-role guard (`engine-guard.test.mjs`). Everything except `daemon-routing.test.mjs` exercises pure helpers; that suite runs a real daemon in a temp runtime dir with both relay ports overridden to free ephemeral ports and fake extensions/bridges — it never binds or dials 9223/9224.
 
 ## License
 

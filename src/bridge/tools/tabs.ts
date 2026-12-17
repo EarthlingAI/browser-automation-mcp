@@ -7,7 +7,30 @@ import {
   ToolContext,
 } from "../registry";
 import { TabInfo } from "../../protocol";
+import { TAB_ID_STRIDE } from "../../daemon/browsers";
 import { coerceBoolean } from "./coerce";
+
+const ENGINE_DESC =
+  '"engine" = a browser run by the host application that embeds this server; its pages are shared with the user, who may be using them';
+
+const openBrowserSchema = z
+  .enum(["auto", "chrome", "engine"])
+  .default("auto")
+  .describe(
+    `"chrome" = the user's own Chrome; ${ENGINE_DESC}. "auto" (default) = chrome when the user's extension is connected, else the engine browser.`,
+  );
+
+const listBrowserSchema = z
+  .enum(["chrome", "engine"])
+  .optional()
+  .describe(
+    `Narrow to one browser. Omit to list every browser you can reach. "chrome" = the user's own Chrome; ${ENGINE_DESC}.`,
+  );
+
+/** Engine-browser tab ids are offset by the daemon; chrome ids are not. */
+function isEngineTab(tabId: number | undefined): boolean {
+  return tabId !== undefined && tabId >= TAB_ID_STRIDE;
+}
 
 export function registerTabTools(server: McpServer, ctx: ToolContext): void {
   registerTool(server, ctx, {
@@ -15,7 +38,7 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     action: "tab",
     title: "List browser tabs",
     description:
-      "List all open tabs across all browser windows. Returns id, url, title, windowId, active, incognito, and leasedBy. Lease-free.",
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. In the engine browser only the pages you may use are listed. Lease-free.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -27,11 +50,13 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
         .string()
         .optional()
         .describe("Substring filter on title/URL (case-insensitive)."),
+      browser: listBrowserSchema,
     },
-    handler: async ({ query }) => {
+    handler: async ({ query, browser }) => {
       const tabs = (await ctx.daemon.send({
         type: "list_tabs",
         query,
+        ...(browser ? { browser } : {}),
       })) as TabInfo[];
       // Annotate each tab with byCurrentSession for direct lease-ownership checks
       // without parsing the agentLabel string.
@@ -54,7 +79,8 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     action: "tab",
     title: "Open a new tab",
     description:
-      "Open a URL in a new tab and auto-claim the lease. Defaults to background (no focus change). Close the tab with browser_close_tab when you are done with it, unless you are leaving it open for the user. Returns the actual loaded url/title plus a `navigated` flag and a `settledAt` timestamp.",
+      "Open a URL in a new tab and auto-claim the lease. Defaults to background (no focus change). Close the tab with browser_close_tab when you are done with it, unless you are leaving it open for the user. Returns the actual loaded url/title, `browser`, a `navigated` flag and a `settledAt` timestamp. " +
+      "The engine browser has no incognito and no windows to choose; its tab cap may refuse a new page. Refusals there: engine_unconfirmed (the host application has not yet confirmed which pages you may use — retry in a moment) and not_agent_page (that page is not yours to use).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -80,14 +106,22 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
         .describe(
           "Open in a fresh incognito window. Best-effort: this extension may be blocked from driving incognito tabs unless the user enabled \"Allow in Incognito\" — you'll get an honest error if so.",
         ),
+      browser: openBrowserSchema,
+      show: z
+        .preprocess(coerceBoolean, z.boolean().default(false))
+        .describe(
+          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser left at auto, show:true opens it in the engine browser when you have one and it is connected, else in Chrome.",
+        ),
     },
-    handler: async ({ url, background, windowId, incognito }) => {
+    handler: async ({ url, background, windowId, incognito, browser, show }) => {
       const tab = (await ctx.daemon.send({
         type: "open_tab",
         url,
         background,
         windowId,
         incognito,
+        browser: browser ?? "auto",
+        ...(show ? { show: true } : {}),
       })) as TabInfo & { navigated?: boolean; settledAt?: number };
       ctx.session.lastLeasedTab = tab.id;
       return tab;
@@ -196,6 +230,7 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
       '"background" — drop focus-emulation; the tab returns to Chrome\'s natural background throttling (~0fps requestAnimationFrame). ' +
       '"render" (default) — enable CDP focus-emulation so a backgrounded canvas SPA (Google Sheets, Figma, Miro) renders as if visible+focused, WITHOUT raising the window or stealing focus. Screenshots and on-screen selection/scroll/menu rendering become faithful; also use it to watch a background auth/OAuth or redirect flow paint faithfully as it runs. This is a rendering/visibility aid, NOT an input precondition — synthetic events and ordinary actions reach the page regardless. ' +
       '"foreground" — the SOLE focus-steal: genuinely raises the browser window and activates the tab, stealing the user\'s focus. Reserve for focus-dependent flows emulation can\'t satisfy: OS file pickers, clipboard-paste permission prompts, drag-and-drop, native :focus-gated UI. Returns previousActiveTab so you can restore the user\'s prior tab afterward. ' +
+      '"show" — let the user see the page: in the engine browser it is shown to the user in the host application\'s viewer without taking focus; in Chrome it is the same as "foreground". ' +
       'Most canvas/rendering needs are met by "render" — only escalate to "foreground" when a native focus gate truly requires it.',
     annotations: {
       readOnlyHint: false,
@@ -205,12 +240,13 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     },
     schema: {
       level: z
-        .enum(["background", "render", "foreground"])
+        .enum(["background", "render", "foreground", "show"])
         .default("render")
         .describe(
           'Ordered visibility level. "background" = drop focus-emulation (natural throttling); ' +
             '"render" (default) = focus-emulation on (faithful rendering, no window raise, no focus theft); ' +
-            '"foreground" = raise the window and steal focus (the only level that does).',
+            '"foreground" = raise the window and steal focus (the only level that does); ' +
+            '"show" = engine browser: shown to the user in the host application\'s viewer without taking focus; Chrome: same as "foreground".',
         ),
       tabId: z
         .coerce.number()
@@ -219,10 +255,13 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
         .describe("Tab id. Omit to use the current leased tab."),
     },
     handler: async ({ level, tabId }) => {
+      const target = tabId ?? ctx.session.lastLeasedTab;
       const cmd =
-        level === "foreground"
-          ? ({ kind: "bring_to_front" } as const)
-          : ({ kind: "set_focus_emulation", enabled: level === "render" } as const);
+        level === "show" && isEngineTab(target)
+          ? ({ kind: "show_tab" } as const)
+          : level === "foreground" || level === "show"
+            ? ({ kind: "bring_to_front" } as const)
+            : ({ kind: "set_focus_emulation", enabled: level === "render" } as const);
       return execOnLeasedTab(ctx, tabId, cmd);
     },
   });

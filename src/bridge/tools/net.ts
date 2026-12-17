@@ -56,7 +56,8 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
       "Uses the default (non-incognito) cookie store; the request never appears in the page's own network log. " +
       "Large bodies: without save_to_path the inline body is cut to max_inline_bytes (truncated:true). With save_to_path " +
       "the body is written to disk (fetchedTo) up to a 25 MB hard ceiling — a body past that is itself capped (truncated:true), " +
-      "and the inline copy becomes a preview cut to max_inline_bytes (previewTruncated:true). Binary responses return bodyBase64.",
+      "and the inline copy becomes a preview cut to max_inline_bytes (previewTruncated:true). Binary responses return bodyBase64. " +
+      "Engine browser: goes there when you hold a lease on an engine tab of that host, and only for the origins of engine tabs you hold (else not_agent_origin); a redirect to another origin is refused. While you hold an engine tab on a host, these requests go to the engine browser, so you cannot reach the user's Chrome cookies for that host through this tool.",
     annotations: {
       // A fetch can mutate server state (POST/PUT/DELETE) — not read-only, and
       // an arbitrary URL is open-world. Not idempotent (a POST repeats side effects).
@@ -186,7 +187,8 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
       "or to grab an auth cookie to replay through browser_fetch. Pass `url` (returns cookies that would be sent to " +
       "that URL) or `domain` (all cookies for the domain); optionally `name` to filter. Returns session + persistent " +
       "cookies with {name, value, domain, path, secure, httpOnly, sameSite, session, expirationDate?}. " +
-      "Read-only. CHIPS partitioned cookies are not returned (the default unpartitioned jar only).",
+      "Read-only. CHIPS partitioned cookies are not returned (the default unpartitioned jar only). " +
+      "Engine browser: read there when you hold a lease on an engine tab of that host, and only cookies for the engine tabs you hold (else not_agent_origin). While you hold an engine tab on a host, you cannot read the user's Chrome cookies for that host through this tool.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,

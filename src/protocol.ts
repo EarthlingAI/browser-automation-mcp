@@ -3,7 +3,10 @@
  *
  * Three message hops:
  *   bridge ↔ daemon   — JSON-line over loopback TCP. Bridges are MCP clients.
- *   daemon ↔ extension — JSON over WebSocket on :9223. One extension at a time.
+ *   daemon ↔ extension — JSON over WebSocket. The user's Chrome dials :9223
+ *                        (one socket, `browser=chrome`); each host-run engine
+ *                        browser dials the engine relay port (default :9224)
+ *                        as `?browser=engine:<hostBrowserId>`. One socket per browser.
  *
  * The daemon is the single source of truth for tab leases and routes
  * commands from bridges to the extension, and events back.
@@ -31,6 +34,11 @@ export interface TabInfo {
   active: boolean;
   /** True when this tab lives in an incognito window. */
   incognito?: boolean;
+  /**
+   * Which browser the tab lives in: "chrome" (the user's own Chrome) or
+   * "engine" (a browser run by the host application that embeds this server). Stamped by the daemon.
+   */
+  browser?: BrowserKind;
   leasedBy?: { sessionId: string; agentLabel?: string; since: number };
 }
 
@@ -104,6 +112,12 @@ export type TabEnvEvent =
  */
 export interface TabEnvState {
   events?: TabEnvEvent[];
+  /**
+   * Engine browser only: the user has used this page (through the host's viewer)
+   * since the agent last snapshotted it. Re-snapshot before relying on refs.
+   * OR-accumulated across the hops of one tool call.
+   */
+  userActed?: boolean;
   /** A native file chooser was intercepted and is awaiting fulfilment via browser_upload. */
   fileChooser?: {
     /** CDP chooser mode: "selectSingle" | "selectMultiple". */
@@ -197,8 +211,15 @@ export type BridgeRequest =
       sessionId: string;
       agentLabel?: string;
       token: string;
+      /**
+       * Bridge↔daemon protocol version (DAEMON_PROTOCOL_VERSION). Absent on
+       * pre-version bridges, which are served exactly as before (chrome only).
+       */
+      protocolVersion?: number;
+      /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID); unlocks `engine:<hostBrowserId>`. */
+      hostBrowserId?: string;
     }
-  | { id: string; type: "list_tabs"; query?: string }
+  | { id: string; type: "list_tabs"; query?: string; browser?: BrowserChoice }
   | {
       id: string;
       type: "open_tab";
@@ -206,7 +227,16 @@ export type BridgeRequest =
       background?: boolean;
       windowId?: number;
       incognito?: boolean;
+      browser?: BrowserChoice;
+      /** Show the page to the user (engine browser: the host's viewer, without taking focus). */
+      show?: boolean;
     }
+  /**
+   * Ask the daemon to exit so a newer bridge can replace it. Honoured only
+   * from a subscribed session whose protocolVersion is HIGHER than the
+   * daemon's own — an older or equal bridge can never take a daemon down.
+   */
+  | { id: string; type: "shutdown"; reason?: string }
   | { id: string; type: "fetch"; req: FetchReq }
   | { id: string; type: "cookies"; filter: CookieFilter }
   | { id: string; type: "close_tab"; tabId: TabId }
@@ -266,6 +296,8 @@ export type ExtCommand =
        * frame, so the SW returns an honest error if Chrome refuses.
        */
       incognito?: boolean;
+      /** Engine browser: ask the host to show the new page to the user. */
+      show?: boolean;
       settle?: SettleOptions;
     }
   | { kind: "tabs_remove"; tabId: TabId }
@@ -618,13 +650,18 @@ export type ExtCommand =
    * previously-active tab so the agent can restore it.
    */
   | { kind: "bring_to_front" }
+  /**
+   * Engine browser only: show the tab in the host application's viewer without
+   * taking his focus (the engine does it; the extension asks over HTTP).
+   */
+  | { kind: "show_tab" }
   | { kind: "indicator_state"; state: IndicatorState };
 
 export interface IndicatorState {
   state: "leased" | "released";
   agentLabel?: string;
   /**
-   * Brand label for the Chrome tab-group title (e.g. "Automation", "Earthling").
+   * Brand label for the Chrome tab-group title (e.g. "Automation", "Acme").
    * Decorated by the daemon from `BROWSER_EXTENSION_TAB_GROUP_LABEL` so the same
    * generic MCP can ship under host-specific branding without per-build edits to
    * the extension. The extension uses `tabGroupBrand ?? "Automation"`.
@@ -640,7 +677,14 @@ export interface ExtRequest {
 
 export type ExtResponse =
   | { id: string; ok: true; result: unknown; env?: TabEnvState }
-  | { id: string; ok: false; error: string; env?: TabEnvState };
+  | {
+      id: string;
+      ok: false;
+      error: string;
+      /** Machine-readable refusal code (e.g. not_agent_page, engine_unconfirmed). */
+      code?: string;
+      env?: TabEnvState;
+    };
 
 export type ExtEvent =
   /**
@@ -667,6 +711,21 @@ export type ExtMessage = ExtResponse | ExtEvent;
 // ─── shared constants ───────────────────────────────────────────────
 
 export const EXT_PORT_DEFAULT = 9223;
+/** Relay port engine-role extensions dial. Only a versioned daemon opens it. */
+export const ENGINE_EXT_PORT_DEFAULT = 9224;
+
+/**
+ * Bridge↔daemon protocol version. Bump when the daemon gains behaviour a
+ * bridge depends on; a bridge that finds a LOWER version asks it to shut down
+ * and spawns its own. Pre-version daemons answer subscribe with no version.
+ *   1 — multi-browser routing (chrome + engine:<hostBrowserId>), shutdown request.
+ */
+export const DAEMON_PROTOCOL_VERSION = 1;
+
+/** A browser a tab can live in. */
+export type BrowserKind = "chrome" | "engine";
+/** Tool-level browser choice; "auto" = chrome when connected, else engine. */
+export type BrowserChoice = BrowserKind | "auto";
 export const DAEMON_PORT_FILE = "daemon.port";
 export const DAEMON_TOKEN_FILE = "subscribe.token";
 export const DAEMON_LOCK_FILE = "daemon.lock";
@@ -674,19 +733,35 @@ export const DAEMON_LOCK_FILE = "daemon.lock";
 /**
  * Loopback port the daemon binds for the WebSocket the Chrome extension dials.
  * Override via BROWSER_AUTOMATION_MCP_RELAY_PORT — useful when 9223 is taken.
- * If you override, you must also update the matching DAEMON_URL constant in
+ * If you override, you must also update the chrome URL in daemonUrl() in
  * browser-extension/background.js (and the probe URL in status.js / status.html);
  * the unpacked extension cannot read env vars.
  */
 export function resolveExtPort(): number {
-  const raw = process.env.BROWSER_AUTOMATION_MCP_RELAY_PORT;
-  if (!raw) return EXT_PORT_DEFAULT;
+  return resolvePortEnv("BROWSER_AUTOMATION_MCP_RELAY_PORT", EXT_PORT_DEFAULT);
+}
+
+/**
+ * Loopback port engine-role extensions dial (`?browser=engine:<hostBrowserId>`).
+ * Override via BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT; the engine writes
+ * the same port into the extension's `engine-role.js` (`relayPort`).
+ */
+export function resolveEngineExtPort(): number {
+  return resolvePortEnv(
+    "BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT",
+    ENGINE_EXT_PORT_DEFAULT,
+  );
+}
+
+function resolvePortEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
     console.error(
-      `[browser-automation-mcp] BROWSER_AUTOMATION_MCP_RELAY_PORT="${raw}" is not a valid port; falling back to ${EXT_PORT_DEFAULT}`,
+      `[browser-automation-mcp] ${name}="${raw}" is not a valid port; falling back to ${fallback}`,
     );
-    return EXT_PORT_DEFAULT;
+    return fallback;
   }
   return parsed;
 }

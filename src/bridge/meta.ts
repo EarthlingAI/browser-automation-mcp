@@ -27,3 +27,18 @@ Reach for the non-obvious surfaces:
 • Canvas spreadsheet/doc data invisible to a snapshot — browser_clipboard moves it in and out.
 
 Responses may carry an 'environment' field when the browser acted around your command — a dialog auto-answered, a popup opened (auto-leased to you), a file chooser intercepted (fulfil via browser_upload). Read it when present.`;
+
+/**
+ * Two-browser paragraph, appended only when the bridge has a host browser
+ * identity (BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — a standalone install
+ * never mentions a browser it cannot reach.
+ */
+export const HOST_BROWSER_INSTRUCTIONS = `Two browsers: "chrome" (the user's own Chrome) and "engine" (a browser run by the host application that embeds this server; its pages are shared with the user through the host's viewer). Tab results carry \`browser\`; browser_list_tabs lists both unless narrowed; browser_open_tab picks one with \`browser\` (default auto: chrome when connected; show:true prefers the engine browser). In the engine browser, environment.userActed:true means the user used the page since your last snapshot — re-snapshot before reusing refs.`;
+
+export function serverInstructions(hasHostBrowser: boolean): string {
+  return hasHostBrowser
+    ? `${SERVER_INSTRUCTIONS}
+
+${HOST_BROWSER_INSTRUCTIONS}`
+    : SERVER_INSTRUCTIONS;
+}

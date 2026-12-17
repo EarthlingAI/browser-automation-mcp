@@ -17,9 +17,41 @@
  * this extension's `chrome-extension://<id>` URL. Browsers set Origin from the executing
  * context and JS cannot override it, so web pages cannot impersonate us. No user-visible
  * token is required.
+ *
+ * Engine role: when a host application loads a copy of this folder into the
+ * browser it runs, it overwrites `engine-role.js` and writes `host.json`; the
+ * worker then dials the host relay as `browser=engine:<hostBrowserId>` and
+ * every tab, cookie, fetch and network-log path runs behind the fail-closed
+ * guard in `engine-guard.js`. With the checked-in stub (the user's Chrome)
+ * none of that is active.
  */
 
-const DAEMON_URL = "ws://127.0.0.1:9223";
+import ROLE_STATIC from "./engine-role.js";
+import {
+  createEngineGuard,
+  guardError,
+  NOT_AGENT_ORIGIN,
+} from "./engine-guard.js";
+
+const ENGINE_ROLE = ROLE_STATIC?.role === "engine";
+const role = ENGINE_ROLE ? { role: "engine" } : {};
+const guard = createEngineGuard({
+  role,
+  chromeApi: chrome,
+  fetchFn: (...a) => fetch(...a),
+  hostUrl: chrome.runtime.getURL("host.json"),
+});
+// Relay port + identity from host.json, read with no-store at worker start
+// (engine role only; see startEngineRole at the bottom of this file).
+let hostRelay = null; // { relayPort, hostBrowserId }
+// Wrap tab-touching chrome APIs synchronously at worker evaluation, before
+// any listener below can fire — no window where an event path runs unguarded.
+if (ENGINE_ROLE) guard.wrapChromeApis(chrome);
+
+function daemonUrl() {
+  if (!ENGINE_ROLE) return "ws://127.0.0.1:9223";
+  return `ws://127.0.0.1:${hostRelay.relayPort}/?browser=engine:${encodeURIComponent(hostRelay.hostBrowserId)}`;
+}
 
 // When THIS service-worker instance woke. Sent in the hello handshake so the
 // daemon's liveness journal can tell an MV3 SW restart from a plain WS blip.
@@ -105,7 +137,7 @@ try {
 
 function connect() {
   try {
-    ws = new WebSocket(DAEMON_URL);
+    ws = new WebSocket(daemonUrl());
   } catch (e) {
     scheduleReconnect();
     return;
@@ -228,17 +260,155 @@ async function handleMessage(raw) {
   // because the attach is blocked carries the blocked state + culprit).
   try {
     const result = await dispatch(req);
-    const env = drainEnv(req.tabId);
+    const env = withUserActed(req.tabId, drainEnv(req.tabId));
     send({ id: req.id, ok: true, result, ...(env ? { env } : {}) });
   } catch (err) {
-    const env = drainEnv(req.tabId);
+    const env = withUserActed(req.tabId, drainEnv(req.tabId));
     send({
       id: req.id,
       ok: false,
       error: err && err.message ? err.message : String(err),
+      // Guard refusals carry a machine-readable code (not_agent_page, …).
+      ...(err?.code ? { code: err.code } : {}),
       ...(env ? { env } : {}),
     });
   }
+}
+
+// ─── user activity (engine role) ────────────────────────────────────
+//
+// The host reports, per page, a sequence number (`owner_input`) that advances
+// whenever the user gives input through the host application's viewer.
+// `userSeen` holds the number at the agent's last snapshot of the tab (or at
+// claim). While the host's number is ahead, every response for the tab
+// carries `userActed:true`, so the agent re-reads before relying on old refs.
+// Never a refusal.
+const userSeen = new Map(); // tabId → user input seq at last snapshot/claim
+
+function noteUserBaseline(tabId) {
+  if (ENGINE_ROLE && tabId != null) userSeen.set(tabId, guard.ownerSeq(tabId));
+}
+
+function withUserActed(tabId, env) {
+  if (!ENGINE_ROLE || tabId == null) return env;
+  const seen = userSeen.get(tabId);
+  if (seen === undefined || guard.ownerSeq(tabId) <= seen) return env;
+  return { ...(env ?? {}), userActed: true };
+}
+
+// ─── engine gate (engine role) ──────────────────────────────────────
+//
+// Command-path half of the guard (the other half wraps the chrome APIs).
+// Unconfirmed → refuse anything that touches a tab, cookies, fetch, the
+// network log or the tab list; confirmed → a tab must be claimable.
+// Indicator pushes that arrive before confirmation are parked and replayed
+// once the set is known (the daemon re-sends leases on every reconnect).
+const pendingIndicators = new Map(); // tabId → IndicatorState
+
+async function engineGate(req) {
+  const c = req.command;
+  const tabId = req.tabId;
+  if (c.kind === "annotate_image") return; // no tab, pure image work
+  if (c.kind === "indicator_state") {
+    if (c.state?.state === "released") {
+      pendingIndicators.delete(tabId);
+      return;
+    }
+    if (!guard.isConfirmed()) {
+      pendingIndicators.set(tabId, c.state);
+      throw guardError("engine_unconfirmed", "lease parked until the host application confirms this agent's pages");
+    }
+    return guard.assertTab(tabId, "lease");
+  }
+  if (c.kind === "tabs_remove") return guard.assertTab(c.tabId, "close tab");
+  if (tabId != null) return guard.assertTab(tabId, c.kind);
+  guard.assertConfirmed(c.kind);
+}
+
+if (ENGINE_ROLE) {
+  globalThis.__browserAutomationHost = {
+    update: (payload) => guard.update(payload),
+    refresh: () => guard.refresh(),
+    status: () => guard.status(),
+  };
+  guard.onConfirm(async () => {
+    for (const [tabId, state] of pendingIndicators) {
+      pendingIndicators.delete(tabId);
+      if (guard.tabAllowed(tabId)) await applyIndicatorState(tabId, state);
+    }
+  });
+  guard.onChange(async ({ added, removed }) => {
+    // Revocation: a page that left the set is dropped at once — debugger
+    // detached, network log stopped, lease state cleared — and reported to
+    // the daemon as closed, which drops the lease there too.
+    for (const tabId of removed) {
+      indicatorState.delete(tabId);
+      pendingPopups.delete(tabId);
+      // Detach whenever a debugger session exists or is being established —
+      // not only for leased tabs: any attach path (command, re-attach, orphan)
+      // must end with the page's revocation. An in-flight attach is detached
+      // once it settles.
+      if (attached.has(tabId)) void debuggerDetachNow(tabId);
+      const inFlight = attachPromises.get(tabId);
+      if (inFlight) inFlight.finally(() => debuggerDetachNow(tabId)).catch(() => {});
+      stopTabNetLog(tabId);
+      networkBuffers.delete(tabId);
+      consoleBuffers.delete(tabId);
+      envEvents.delete(tabId);
+      envStanding.delete(tabId);
+      userSeen.delete(tabId);
+      send({ type: "tab_closed", tabId });
+    }
+    for (const tabId of added) {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        send({ type: "tab_updated", tab: tabInfoOf(t) });
+        // A pop-up from a held tab that the host adopted a moment later.
+        const opener = pendingPopups.get(tabId);
+        if (opener !== undefined) {
+          pendingPopups.delete(tabId);
+          if (isLeasedTab(opener))
+            send({ type: "popup_opened", openerTabId: opener, tab: tabInfoOf(t) });
+        }
+      } catch {}
+    }
+  });
+}
+
+function tabInfoOf(t) {
+  return {
+    id: t.id,
+    url: t.url ?? "",
+    title: t.title ?? "",
+    windowId: t.windowId,
+    active: !!t.active,
+  };
+}
+
+/** URLs of the tabs this agent holds (leased AND claimable) — the cookie/fetch scope. */
+async function heldTabUrls() {
+  const urls = [];
+  for (const [tabId, st] of indicatorState) {
+    if (st?.state !== "leased" || !guard.tabAllowed(tabId)) continue;
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (t.url) urls.push(new URL(t.url));
+    } catch {}
+  }
+  return urls;
+}
+
+function hostUnder(host, domain) {
+  const d = String(domain).replace(/^\./, "").toLowerCase();
+  const h = String(host).toLowerCase();
+  return h === d || h.endsWith(`.${d}`);
+}
+
+function notAgentOrigin(what) {
+  return guardError(
+    NOT_AGENT_ORIGIN,
+    `In the engine browser, ${what} is only available for sites open in tabs you hold. Claim a tab on that site with browser_switch_tab (or open one with browser_open_tab) first.`,
+  );
 }
 
 // Agent-activity tracker per tab: in-flight command count + last-completion
@@ -261,7 +431,11 @@ function isAgentDriving(tabId) {
 async function dispatch(req) {
   const c = req.command;
   const tabId = req.tabId;
+  if (ENGINE_ROLE) await engineGate(req);
   if (c.kind === "indicator_state") return applyIndicatorState(tabId, c.state);
+  // A tree snapshot is the agent re-reading the page: user activity up to
+  // now is accounted for.
+  if (c.kind === "snapshot_capture" && c.withTree) noteUserBaseline(tabId);
   // Standing attachBlocked → opportunistic fire-and-forget retry on every
   // tab-targeted command. The blocker (foreign debugger client) can vanish at
   // any time with no event we can observe; retrying at command time means the
@@ -559,6 +733,7 @@ async function dispatchInner(req) {
     case "get_focused_tab":
       return getFocusedTab();
     case "tabs_create":
+      if (ENGINE_ROLE) return engineOpenTab(c.url, !!c.show);
       return createTab(c.url, c.background !== false, c.settle, c.windowId, c.incognito);
     case "tabs_remove":
       return removeTab(c.tabId);
@@ -628,7 +803,14 @@ async function dispatchInner(req) {
     case "handle_dialog":
       return setDialogHandler(tabId, c);
     case "bring_to_front":
+      // The engine browser has no window to raise: "foreground" there means
+      // showing the page to the user, which the host application does.
+      if (ENGINE_ROLE) return engineShowTab(tabId);
       return bringToFront(tabId);
+    case "show_tab":
+      if (!ENGINE_ROLE)
+        throw new Error("show_tab is only for the engine browser; use bring_to_front in Chrome");
+      return engineShowTab(tabId);
     case "wait_for":
       // Route condition-mode through chrome.debugger Runtime.evaluate so the
       // predicate runs as the debugger (bypassing strict-CSP sites like Suno/
@@ -648,7 +830,9 @@ async function dispatchInner(req) {
 // ─── chrome.tabs operations ─────────────────────────────────────────
 
 async function queryTabs(query) {
-  const tabs = await chrome.tabs.query({});
+  // Engine role: only the pages this agent may use — the engine's own
+  // watch/fetch/lease tabs are never listed.
+  const tabs = (await chrome.tabs.query({})).filter((t) => guard.tabAllowed(t.id));
   const mapped = tabs.map((t) => ({
     id: t.id,
     url: t.url ?? "",
@@ -673,7 +857,7 @@ async function getFocusedTab() {
       active: true,
       lastFocusedWindow: true,
     });
-    if (!t) return null;
+    if (!t || !guard.tabAllowed(t.id)) return null;
     return { id: t.id, title: t.title ?? "", url: t.url ?? "" };
   } catch {
     return null;
@@ -740,6 +924,50 @@ async function createTab(url, background, settle, windowId, incognito) {
   };
 }
 
+// ─── engine browser pages (engine role) ─────────────────────────────
+
+/**
+ * Open a page in the engine browser. The host opens it (under its own tab
+ * cap) and makes it claimable before replying; the extension never calls
+ * chrome.tabs.create there. `show` asks the host to show it to the user.
+ */
+async function engineOpenTab(url, show) {
+  const r = await guard.hostFetch("pagesPath", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url, show: !!show }),
+  });
+  const j = await r.json();
+  const targetId = j?.target_id;
+  if (!targetId) throw new Error("the host application did not return the new page's id");
+  const tabId = await guard.tabOfTarget(targetId);
+  const settled = await waitForTabComplete(tabId, 15_000).catch(() => null);
+  const fresh = await chrome.tabs.get(tabId);
+  const landed = fresh.url ?? "";
+  return {
+    id: fresh.id,
+    url: landed,
+    title: fresh.title ?? "",
+    windowId: fresh.windowId,
+    active: !!fresh.active,
+    incognito: false,
+    navigated: urlsLookLikeMatch(url || "", landed),
+    settledAt: Date.now(),
+    settled: settled ?? { via: "timeout", elapsedMs: 15_000 },
+    previousActiveTab: null,
+    ...(show ? { shown: true } : {}),
+  };
+}
+
+/** Show a held page in the host application's viewer without taking focus. */
+async function engineShowTab(tabId) {
+  await guard.assertTab(tabId, "show");
+  const targetId = guard.targetOf(tabId);
+  if (!targetId) throw new Error(`tab ${tabId} has no page id in the engine browser`);
+  await guard.hostFetch("showPath", { method: "POST" }, { target_id: targetId });
+  return { shown: true, tabId };
+}
+
 function urlsLookLikeMatch(requested, landed) {
   if (!landed) return false;
   if (!requested) return true;
@@ -786,6 +1014,16 @@ const TEXT_CONTENT_TYPE_RE =
 // is never readable (Fetch spec forbidden header) — the caller reads cookies
 // via browser_cookies. Errors are thrown with an actionable message.
 async function runFetch(req) {
+  // Engine role: only the origins of tabs this agent holds.
+  let heldOrigins = null;
+  if (ENGINE_ROLE) {
+    heldOrigins = new Set((await heldTabUrls()).map((u) => u.origin));
+    let origin = "";
+    try {
+      origin = new URL(req.url).origin;
+    } catch {}
+    if (!heldOrigins.has(origin)) throw notAgentOrigin(`browser_fetch to ${origin || req.url}`);
+  }
   const controller = new AbortController();
   const timeoutMs = req.timeoutMs ?? 30_000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -811,6 +1049,16 @@ async function runFetch(req) {
     );
   } finally {
     clearTimeout(timer);
+  }
+
+  // A redirect may have left the held origins; don't hand that body back.
+  if (heldOrigins) {
+    let finalOrigin = "";
+    try {
+      finalOrigin = new URL(res.url).origin;
+    } catch {}
+    if (finalOrigin && !heldOrigins.has(finalOrigin))
+      throw notAgentOrigin(`a fetch that redirects to ${finalOrigin}`);
   }
 
   const headers = {};
@@ -875,7 +1123,29 @@ async function readCookies(filter) {
   if (filter.url) query.url = filter.url;
   if (filter.domain) query.domain = filter.domain;
   if (filter.name) query.name = filter.name;
-  const cookies = await chrome.cookies.getAll(query);
+  let heldHosts = null;
+  if (ENGINE_ROLE) {
+    // Engine role: only cookies for the tabs this agent holds. A url must be
+    // on a held origin; a domain must cover (or sit under) a held host, and
+    // the result is cut to cookies a held tab would actually send.
+    const held = await heldTabUrls();
+    heldHosts = held.map((u) => u.hostname);
+    if (filter.url) {
+      let origin = "";
+      try {
+        origin = new URL(filter.url).origin;
+      } catch {}
+      if (!held.some((u) => u.origin === origin))
+        throw notAgentOrigin(`reading cookies for ${origin || filter.url}`);
+    }
+    if (
+      filter.domain &&
+      !heldHosts.some((h) => hostUnder(h, filter.domain) || hostUnder(filter.domain, h))
+    )
+      throw notAgentOrigin(`reading cookies for ${filter.domain}`);
+  }
+  let cookies = await chrome.cookies.getAll(query);
+  if (heldHosts) cookies = cookies.filter((c) => heldHosts.some((h) => hostUnder(h, c.domain)));
   return cookies.map((c) => ({
     name: c.name,
     value: c.value,
@@ -1544,50 +1814,48 @@ function debuggerAttach(tabId) {
   }
   const inFlight = attachPromises.get(tabId);
   if (inFlight) return inFlight;
+  // Promise form (the host-browser guard wraps chrome.debugger.attach and refuses a
+  // tab outside the claimable set by rejecting).
   const p = new Promise((resolve, reject) => {
-    chrome.debugger.attach({ tabId }, "1.3", () => {
-      if (chrome.runtime.lastError)
-        reject(new Error(chrome.runtime.lastError.message));
-      else {
-        attached.add(tabId);
-        // Re-assert any session-scoped CDP overrides this tab is flagged for on
-        // this fresh attach — focus-emulation (invariant #27) and/or the viewport
-        // override (browser_resize). Both are debugger-session-scoped, so the
-        // prior session's overrides were lost on detach; re-applying here (and
-        // resolving only after they complete) means the action that triggered
-        // this attach runs with rAF live AND the viewport already resized. A
-        // re-assert failure must not break the attach, so we always resolve.
-        //
-        // Safe-default Page.enable: subscribed unconditionally on every fresh
-        // attach so the global `Page.javascriptDialogOpening` listener fires
-        // for ANY native dialog — armed disposition wins when set, otherwise
-        // the type-aware safe-default answers (dismiss; beforeunload accepts).
-        // Guarantees no tool can block on a native confirm/prompt/alert/
-        // beforeunload even when the debugger is attached for an unrelated
-        // reason (focus-emulation, viewport override, screenshot, evaluate).
-        // See invariant #35.
-        const reasserts = [
-          sendDebuggerCommand(tabId, "Page.enable").catch(() => {}),
-          // File-chooser interception (invariant: no tool ever blocks on a
-          // native OS picker). With this on, a click that would open the OS
-          // file dialog instead fires Page.fileChooserOpened — recorded as a
-          // standing env state and fulfilled headlessly by browser_upload
-          // (paths, no ref). Debugger-session-scoped like the other overrides,
-          // hence re-asserted on every fresh attach.
-          sendDebuggerCommand(tabId, "Page.setInterceptFileChooserDialog", {
-            enabled: true,
-          }).catch(() => {}),
-        ];
-        if (focusEmulated.has(tabId))
-          reasserts.push(assertFocusEmulation(tabId, true));
-        if (deviceMetrics.has(tabId))
-          reasserts.push(assertDeviceMetrics(tabId));
-        Promise.all(reasserts).then(
-          () => resolve(),
-          () => resolve(),
-        );
-      }
-    });
+    chrome.debugger.attach({ tabId }, "1.3").then(() => {
+      attached.add(tabId);
+      // Re-assert any session-scoped CDP overrides this tab is flagged for on
+      // this fresh attach — focus-emulation (invariant #27) and/or the viewport
+      // override (browser_resize). Both are debugger-session-scoped, so the
+      // prior session's overrides were lost on detach; re-applying here (and
+      // resolving only after they complete) means the action that triggered
+      // this attach runs with rAF live AND the viewport already resized. A
+      // re-assert failure must not break the attach, so we always resolve.
+      //
+      // Safe-default Page.enable: subscribed unconditionally on every fresh
+      // attach so the global `Page.javascriptDialogOpening` listener fires
+      // for ANY native dialog — armed disposition wins when set, otherwise
+      // the type-aware safe-default answers (dismiss; beforeunload accepts).
+      // Guarantees no tool can block on a native confirm/prompt/alert/
+      // beforeunload even when the debugger is attached for an unrelated
+      // reason (focus-emulation, viewport override, screenshot, evaluate).
+      // See invariant #35.
+      const reasserts = [
+        sendDebuggerCommand(tabId, "Page.enable").catch(() => {}),
+        // File-chooser interception (invariant: no tool ever blocks on a
+        // native OS picker). With this on, a click that would open the OS
+        // file dialog instead fires Page.fileChooserOpened — recorded as a
+        // standing env state and fulfilled headlessly by browser_upload
+        // (paths, no ref). Debugger-session-scoped like the other overrides,
+        // hence re-asserted on every fresh attach.
+        sendDebuggerCommand(tabId, "Page.setInterceptFileChooserDialog", {
+          enabled: true,
+        }).catch(() => {}),
+      ];
+      if (focusEmulated.has(tabId))
+        reasserts.push(assertFocusEmulation(tabId, true));
+      if (deviceMetrics.has(tabId))
+        reasserts.push(assertDeviceMetrics(tabId));
+      Promise.all(reasserts).then(
+        () => resolve(),
+        () => resolve(),
+      );
+    }, (e) => reject(e instanceof Error ? e : new Error(String(e))));
   });
   attachPromises.set(tabId, p);
   p.finally(() => attachPromises.delete(tabId)).catch(() => {});
@@ -2381,6 +2649,8 @@ async function applyIndicatorState(tabId, state) {
   if (tabId == null) return { ok: false };
   if (state.state === "released") {
     indicatorState.delete(tabId);
+    userSeen.delete(tabId);
+    stopTabNetLog(tabId);
     // Clean lease release ends the debugger hold immediately so the "started
     // debugging" infobar clears at once (fire-and-forget — must not block the
     // indicator/tab-group update; debuggerDetachNow is safe when not attached).
@@ -2393,7 +2663,12 @@ async function applyIndicatorState(tabId, state) {
     envEvents.delete(tabId);
     envStanding.delete(tabId);
   } else {
+    const wasLeased = indicatorState.get(tabId)?.state === "leased";
     indicatorState.set(tabId, state);
+    // Engine role: the claim is the agent's baseline for user activity, and
+    // its network log starts here (only claimed tabs are logged at all).
+    if (!wasLeased) noteUserBaseline(tabId);
+    if (ENGINE_ROLE) startTabNetLog(tabId);
     // The lease OWNS the debugger session: attach eagerly at claim (fire-and-
     // forget — must not block the indicator/tab-group update). Eager attach is
     // what pre-empts the password-manager-iframe attach poisoning (an iframe
@@ -2484,8 +2759,8 @@ async function updateTabGroup(tabId, state) {
     const label = state.agentLabel || "";
     // Brand prefix is host-controlled via `BROWSER_EXTENSION_TAB_GROUP_LABEL`
     // env var on the daemon. The daemon stamps it onto every IndicatorState.
-    // Defaults to "Automation" for the generic MCP build; Earthling sets it to
-    // "Earthling" so the user-visible group title reads "Earthling — <agent>".
+    // Defaults to "Automation" for the generic MCP build; a host application
+    // may set its own brand so the group title reads "<brand> — <agent>".
     const brand = state.tabGroupBrand || "Automation";
     const title = label ? `${brand} — ${label}` : brand;
     const groupId = await ensureGroup(tab.windowId, title, tabId);
@@ -2904,29 +3179,59 @@ function getNetwork(tabId, opts) {
   };
 }
 
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    const buf = networkBuffers.get(details.tabId) ?? [];
-    const seq = (networkSeq.get(details.tabId) ?? 0) + 1;
-    networkSeq.set(details.tabId, seq);
-    buf.push({
-      seq,
-      method: details.method,
-      url: details.url,
-      status: details.statusCode,
-      type: details.type,
-      ts: details.timeStamp,
-    });
-    // Buffer 500 entries (up from 200) so cursor pagination can page back
-    // through more history before falling off the end.
-    if (buf.length > 500) buf.splice(0, buf.length - 500);
-    networkBuffers.set(details.tabId, buf);
-  },
-  { urls: ["<all_urls>"] },
-);
+function recordNetwork(details) {
+  if (details.tabId < 0) return;
+  const buf = networkBuffers.get(details.tabId) ?? [];
+  const seq = (networkSeq.get(details.tabId) ?? 0) + 1;
+  networkSeq.set(details.tabId, seq);
+  buf.push({
+    seq,
+    method: details.method,
+    url: details.url,
+    status: details.statusCode,
+    type: details.type,
+    ts: details.timeStamp,
+  });
+  // Buffer 500 entries (up from 200) so cursor pagination can page back
+  // through more history before falling off the end.
+  if (buf.length > 500) buf.splice(0, buf.length - 500);
+  networkBuffers.set(details.tabId, buf);
+}
+
+// The user's Chrome: one global listener, as always. Engine role: NO global
+// listener — one listener filtered to each claimed tab, added on claim and
+// removed on release / revocation / close, so the engine's own tabs' traffic
+// is never even observed.
+const tabNetListeners = new Map(); // tabId → listener (engine role)
+if (!ENGINE_ROLE) {
+  chrome.webRequest.onCompleted.addListener(recordNetwork, { urls: ["<all_urls>"] });
+}
+
+function startTabNetLog(tabId) {
+  if (!ENGINE_ROLE || tabId == null || tabNetListeners.has(tabId)) return;
+  if (!guard.tabAllowed(tabId)) return;
+  const fn = (d) => {
+    if (d.tabId === tabId) recordNetwork(d);
+  };
+  chrome.webRequest.onCompleted.addListener(fn, { urls: ["<all_urls>"], tabId });
+  tabNetListeners.set(tabId, fn);
+}
+
+function stopTabNetLog(tabId) {
+  const fn = tabNetListeners.get(tabId);
+  if (!fn) return;
+  chrome.webRequest.onCompleted.removeListener(fn);
+  tabNetListeners.delete(tabId);
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  // Engine role: the engine's own tabs are never reported, even as closed.
+  const visible = guard.tabAllowed(tabId);
+  stopTabNetLog(tabId);
+  userSeen.delete(tabId);
+  pendingIndicators.delete(tabId);
+  pendingPopups.delete(tabId);
+  guard.forgetTab(tabId);
   consoleBuffers.delete(tabId);
   networkBuffers.delete(tabId);
   indicatorState.delete(tabId);
@@ -2950,7 +3255,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     detachTimers.delete(tabId);
   }
   attached.delete(tabId);
-  send({ type: "tab_closed", tabId });
+  if (visible) send({ type: "tab_closed", tabId });
 });
 chrome.tabs.onAttached.addListener((tabId) => {
   const state = indicatorState.get(tabId);
@@ -2985,6 +3290,10 @@ void chrome.tabs
   .catch(() => {});
 
 chrome.tabs.onCreated.addListener((tab) => {
+  if (ENGINE_ROLE) {
+    void engineTabCreated(tab);
+    return;
+  }
   send({
     type: "tab_created",
     tab: {
@@ -3038,6 +3347,30 @@ chrome.tabs.onCreated.addListener((tab) => {
     },
   });
 });
+// Engine role: a new tab is reported only once the host has made it
+// claimable (the guard's change hook announces it). A popup from a held tab
+// is reported on the opener and auto-leased only if the host lets this agent
+// have it — now, or when it arrives in the claimable set a moment later
+// (`pendingPopups`, resolved in the change hook). There is no window focus to
+// restore in the engine browser.
+const pendingPopups = new Map(); // popup tabId → opener tabId
+
+async function engineTabCreated(tab) {
+  if (tab.openerTabId == null || !isLeasedTab(tab.openerTabId)) return;
+  pendingPopups.set(tab.id, tab.openerTabId);
+  await guard.refresh();
+  const mine = guard.tabAllowed(tab.id) && pendingPopups.get(tab.id) === tab.openerTabId;
+  if (mine) pendingPopups.delete(tab.id);
+  pushEnvEvent(tab.openerTabId, {
+    kind: "popup",
+    tabId: tab.id,
+    url: tab.url || tab.pendingUrl || "",
+    restoredFocus: false,
+    leased: mine && Boolean(ws && ws.readyState === WebSocket.OPEN),
+  });
+  if (mine) send({ type: "popup_opened", openerTabId: tab.openerTabId, tab: tabInfoOf(tab) });
+}
+
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status === "loading") indicatorInjected.delete(tabId);
   if (info.status === "complete") {
@@ -3046,6 +3379,7 @@ chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
       void pushIndicatorToPage(tabId, state);
   }
   if (info.status !== "complete" && !info.url && !info.title) return;
+  if (!guard.tabAllowed(tabId)) return;
   send({
     type: "tab_updated",
     tab: {
@@ -3059,7 +3393,9 @@ chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
 });
 
 async function emitInitialTabs() {
-  const tabs = await chrome.tabs.query({});
+  // Engine role, unconfirmed: nothing yet — the guard's change hook announces
+  // each claimable page once the set is known.
+  const tabs = (await chrome.tabs.query({})).filter((t) => guard.tabAllowed(t.id));
   for (const t of tabs) {
     send({
       type: "tab_updated",
@@ -3074,4 +3410,26 @@ async function emitInitialTabs() {
   }
 }
 
-void connect();
+// Engine role: read host.json (no-store) for the relay port and identity,
+// retrying every 500 ms until it is readable, then start the guard's
+// fail-closed fetch loop and dial the host relay.
+async function startEngineRole() {
+  for (;;) {
+    try {
+      const host = await guard.readHost();
+      hostRelay = { relayPort: host.relayPort, hostBrowserId: host.hostBrowserId };
+      break;
+    } catch (e) {
+      console.error("[browser-bg] host.json not readable yet:", e?.message ?? e);
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  void guard.start();
+  connect();
+}
+
+if (ENGINE_ROLE) {
+  void startEngineRole();
+} else {
+  void connect();
+}

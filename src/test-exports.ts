@@ -48,5 +48,25 @@ export {
 export { VISUAL_CONSTANTS } from "./bridge/tools/visual";
 export { computeDrawStroke } from "./bridge/tools/containment";
 export { runUnifiedCapture, type CaptureOpts, type CaptureResult } from "./bridge/tools/capture";
-export { BUILD_STAMP, SERVER_INSTRUCTIONS } from "./bridge/meta";
+export { BUILD_STAMP, SERVER_INSTRUCTIONS, serverInstructions } from "./bridge/meta";
 export { inferExtTimeout } from "./daemon/timeouts";
+export {
+  BrowserIndex,
+  TAB_ID_STRIDE,
+  parseBrowserParam,
+  reachableKeys,
+  resolveChoice,
+  globalizeResult,
+  globalizeEnv,
+  hostMatches,
+} from "./daemon/browsers";
+export { DAEMON_PROTOCOL_VERSION, BROWSER_EXTENSION_ORIGIN } from "./protocol";
+export { replaceDaemon, ensureDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
+export {
+  parseNetstatListeningPid,
+  parseLsofPid,
+  parseSsListeningPid,
+  looksLikeDaemonCommandLine,
+  findListeningPid,
+  commandLineOf,
+} from "./daemon/takeover";

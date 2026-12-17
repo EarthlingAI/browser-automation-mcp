@@ -9,7 +9,7 @@
 
 import { join } from "node:path";
 import { startDaemon } from "./daemon/server";
-import { ensureDaemon } from "./daemon/spawn";
+import { ensureDaemon, replaceDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
 import { startBridge } from "./bridge/mcp";
 
 /**
@@ -59,10 +59,17 @@ async function main(): Promise<void> {
 
   const scriptPath = process.argv[1]!;
   const endpoint = await ensureDaemon(runtimeDir, scriptPath);
+  // BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID unlocks this bridge's own engine browser
+  // (`engine:<hostBrowserId>`); absent, the bridge reaches the user's Chrome only.
+  const hostBrowserId = process.env.BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID?.trim() || undefined;
   await startBridge({
     agentLabel,
     endpoint,
+    hostBrowserId,
     ensureDaemonFn: () => ensureDaemon(runtimeDir, scriptPath),
+    replaceDaemonFn: (old, requestShutdown) =>
+      replaceDaemon(runtimeDir, scriptPath, old, requestShutdown),
+    takeOverPreVersionFn: (old) => takeOverPreVersionDaemon(runtimeDir, scriptPath, old),
   });
 }
 

@@ -85,7 +85,7 @@ export type ToolHandler<S extends ZodRawShape> = (
 
 /**
  * Automation-run surface `action` verb. Static per tool. The literal set is
- * OWNED by Earthling's engine (engine/agent/tooling.py) — this union mirrors
+ * OWNED by the host application that consumes the surface member — this union mirrors
  * that contract and must be kept in step with it. The UI coalesces consecutive
  * automation tool calls into one "automation run" bubble keyed on this verb,
  * NOT on server names.
@@ -529,7 +529,7 @@ export interface ImagePayload {
 
 /**
  * Automation-run surface member. Rides in-band as the RESERVED FIRST member of
- * every tool result's JSON object so Earthling's UI can coalesce consecutive
+ * every tool result's JSON object so a host UI can coalesce consecutive
  * browser/desktop automation tool calls into one human-readable "automation
  * run" bubble ("Working in Chrome · outlook.office.com · Clicking…"). The
  * contract is server-name-agnostic: a server opts in purely by emitting this
@@ -538,7 +538,7 @@ export interface ImagePayload {
  * in-band as the first object member (ordering is by construction, object
  * literal spread).
  *
- * OWNER: Earthling engine (engine/agent/tooling.py) defines this contract;
+ * OWNER: the host application defines this contract;
  * these literals and key names mirror it and must be kept in step. Values are
  * data only. Optional keys are OMITTED (never null/empty) when unknown.
  */

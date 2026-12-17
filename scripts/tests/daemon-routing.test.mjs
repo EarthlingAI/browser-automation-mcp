@@ -1,0 +1,555 @@
+// Multi-browser daemon: routing, tab-id namespacing, per-agent reachability,
+// protocol versioning and the shutdown request.
+//
+// Pure helpers are tested through test-exports; the wire behaviour runs a REAL
+// daemon (`dist/index.js --daemon`) in a temp runtime dir with BOTH relay
+// ports overridden to free ephemeral ports — it never binds or dials 9223 or
+// 9224 — and drives it with fake extensions (ws, extension Origin) and fake
+// bridges (JSON lines over TCP).
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer, createConnection } from "node:net";
+import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import WebSocket from "ws";
+import {
+  BrowserIndex,
+  TAB_ID_STRIDE,
+  parseBrowserParam,
+  reachableKeys,
+  resolveChoice,
+  globalizeResult,
+  globalizeEnv,
+  hostMatches,
+  parseNetstatListeningPid,
+  parseLsofPid,
+  parseSsListeningPid,
+  looksLikeDaemonCommandLine,
+  serverInstructions,
+  SERVER_INSTRUCTIONS,
+  DAEMON_PROTOCOL_VERSION,
+  BROWSER_EXTENSION_ORIGIN,
+} from "../../dist/test-exports.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const ENTRY = join(here, "../../dist/index.js");
+
+// ─── pure helpers ────────────────────────────────────────────────────
+
+test("chrome keeps its own tab ids; engine browsers are offset and round-trip", () => {
+  const idx = new BrowserIndex();
+  assert.equal(idx.toGlobal("chrome", 794859228), 794859228);
+  const g = idx.toGlobal("engine:titan", 1026411584);
+  assert.ok(g >= TAB_ID_STRIDE && Number.isSafeInteger(g));
+  assert.deepEqual(idx.fromGlobal(g), { key: "engine:titan", localId: 1026411584 });
+  assert.deepEqual(idx.fromGlobal(794859228), { key: "chrome", localId: 794859228 });
+  // Distinct agents never share an index; an unknown index has no browser.
+  const other = idx.toGlobal("engine:terra", 5);
+  assert.notEqual(Math.floor(other / TAB_ID_STRIDE), Math.floor(g / TAB_ID_STRIDE));
+  assert.equal(idx.fromGlobal(7999 * TAB_ID_STRIDE + 1).key, undefined);
+  // Index is a pure function of the agent id, so a fresh daemon agrees.
+  assert.equal(new BrowserIndex().toGlobal("engine:titan", 1026411584), g);
+});
+
+test("relay query parsing keeps chrome and engine browsers apart", () => {
+  assert.deepEqual(parseBrowserParam("/", "chrome"), { ok: true, key: "chrome" });
+  assert.deepEqual(parseBrowserParam("/?browser=chrome", "chrome"), { ok: true, key: "chrome" });
+  assert.equal(parseBrowserParam("/?browser=engine:titan", "chrome").ok, false);
+  assert.deepEqual(parseBrowserParam("/?browser=engine:titan", "engine"), {
+    ok: true,
+    key: "engine:titan",
+  });
+  assert.equal(parseBrowserParam("/", "engine").ok, false);
+  assert.equal(parseBrowserParam("/?browser=chrome", "engine").ok, false);
+  assert.equal(parseBrowserParam("/?browser=engine:bad%20id", "engine").ok, false);
+});
+
+test("reachability and the auto rule", () => {
+  assert.deepEqual(reachableKeys(undefined), ["chrome"]);
+  assert.deepEqual(reachableKeys("titan"), ["chrome", "engine:titan"]);
+  const up = (keys) => (k) => keys.includes(k);
+  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome"])), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("auto", "titan", up([])), { ok: true, key: "engine:titan" });
+  assert.deepEqual(resolveChoice(undefined, undefined, up([])), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("engine", "titan", up(["chrome"])), { ok: true, key: "engine:titan" });
+  assert.equal(resolveChoice("engine", undefined, up([])).ok, false);
+  // open_tab show:true at auto prefers the engine browser when it is connected.
+  const show = { preferEngine: true };
+  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome", "engine:titan"]), show), { ok: true, key: "engine:titan" });
+  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome"]), show), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("auto", undefined, up(["chrome"]), show), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("chrome", "titan", up(["chrome", "engine:titan"]), show), { ok: true, key: "chrome" });
+});
+
+test("results and popup env events are translated into the global namespace", () => {
+  const idx = new BrowserIndex();
+  const off = idx.toGlobal("engine:titan", 0);
+  const created = globalizeResult(idx, "engine:titan", "tabs_create", {
+    id: 3,
+    url: "u",
+    title: "t",
+    windowId: 1,
+    active: false,
+    previousActiveTab: { id: 4, title: "", url: "" },
+  });
+  assert.equal(created.id, off + 3);
+  assert.equal(created.browser, "engine");
+  assert.equal(created.previousActiveTab.id, off + 4);
+  const listed = globalizeResult(idx, "chrome", "tabs_query", [{ id: 9, url: "", title: "", windowId: 1, active: true }]);
+  assert.deepEqual(listed.map((t) => [t.id, t.browser]), [[9, "chrome"]]);
+  assert.deepEqual(globalizeResult(idx, "engine:titan", "tabs_remove", { closed: 3 }), { closed: off + 3 });
+  const env = globalizeEnv(idx, "engine:titan", {
+    events: [{ kind: "popup", tabId: 5, url: "", restoredFocus: false, leased: true }, { kind: "dialog" }],
+  });
+  assert.equal(env.events[0].tabId, off + 5);
+  assert.deepEqual(env.events[1], { kind: "dialog" });
+  assert.equal(hostMatches("app.example.com", ".example.com"), true);
+  assert.equal(hostMatches("example.com", "example.com"), true);
+  assert.equal(hostMatches("badexample.com", "example.com"), false);
+});
+
+// ─── live daemon ─────────────────────────────────────────────────────
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitFor(pred, ms = 10_000, what = "condition") {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await pred();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+async function startDaemon() {
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-routing-"));
+  const relay = await freePort();
+  const engineRelay = await freePort();
+  assert.ok(relay !== 9223 && engineRelay !== 9224 && relay !== 9224 && engineRelay !== 9223);
+  const child = spawn(process.execPath, [ENTRY, "--daemon"], {
+    env: {
+      ...process.env,
+      BROWSER_AUTOMATION_MCP_RUNTIME_DIR: dir,
+      BROWSER_AUTOMATION_MCP_RELAY_PORT: String(relay),
+      BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT: String(engineRelay),
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  const exited = new Promise((r) => child.once("exit", (code) => r(code)));
+  const endpoint = await waitFor(() => {
+    const pf = join(dir, "daemon.port");
+    const tf = join(dir, "subscribe.token");
+    if (!existsSync(pf) || !existsSync(tf)) return null;
+    const port = Number(readFileSync(pf, "utf8"));
+    const token = readFileSync(tf, "utf8").trim();
+    return port && token ? { port, token } : null;
+  }, 15_000, "daemon endpoint");
+  // The engine relay listens asynchronously; wait until it accepts.
+  await waitFor(
+    () =>
+      new Promise((r) => {
+        const s = createConnection({ host: "127.0.0.1", port: engineRelay });
+        s.once("connect", () => (s.destroy(), r(true)));
+        s.once("error", () => r(false));
+      }),
+    10_000,
+    "engine relay",
+  );
+  return {
+    dir,
+    relay,
+    engineRelay,
+    endpoint,
+    child,
+    exited,
+    stderr: () => stderr,
+    stop: async () => {
+      if (child.exitCode === null) child.kill();
+      await exited;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** Fake extension: answers tabs_query with its own tabs; records every request. */
+function fakeExtension(port, query, tabs) {
+  const url = `ws://127.0.0.1:${port}/${query ? `?browser=${query}` : ""}`;
+  const ws = new WebSocket(url, { origin: BROWSER_EXTENSION_ORIGIN });
+  const requests = [];
+  ws.on("message", (raw) => {
+    const req = JSON.parse(String(raw));
+    requests.push(req);
+    let result = { ok: true };
+    if (req.command.kind === "tabs_query") result = tabs;
+    else if (req.command.kind === "get_focused_tab") result = null;
+    else if (req.command.kind === "evaluate") result = { tabSeen: req.tabId };
+    ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+  });
+  const opened = new Promise((resolve, reject) => {
+    ws.once("open", () => {
+      // Like the real extension: announce its tabs on every connect.
+      for (const t of tabs) ws.send(JSON.stringify({ type: "tab_updated", tab: t }));
+      resolve();
+    });
+    ws.once("unexpected-response", (_req, res) => reject(new Error(`refused ${res.statusCode}`)));
+    ws.once("error", reject);
+  });
+  return { ws, requests, opened };
+}
+
+/** Fake bridge: JSON-line request/response over the daemon's TCP port. */
+async function fakeBridge(endpoint, subscribeExtra = {}) {
+  const sock = createConnection({ host: "127.0.0.1", port: endpoint.port });
+  await new Promise((r, j) => (sock.once("connect", r), sock.once("error", j)));
+  let buf = "";
+  let n = 0;
+  const pending = new Map();
+  sock.on("data", (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const msg = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      pending.get(msg.id)?.(msg);
+      pending.delete(msg.id);
+    }
+  });
+  const call = (req) =>
+    new Promise((resolve) => {
+      const id = `r${++n}`;
+      pending.set(id, resolve);
+      sock.write(JSON.stringify({ id, ...req }) + "\n");
+    });
+  const sub = await call({
+    type: "subscribe",
+    sessionId: `s-${Math.random().toString(16).slice(2)}`,
+    token: endpoint.token,
+    ...subscribeExtra,
+  });
+  return { call, sub, close: () => sock.destroy() };
+}
+
+const tab = (id, url = `https://site${id}.test/`) => ({ id, url, title: `t${id}`, windowId: 1, active: false });
+
+test("live daemon: one socket per browser, namespaced ids, per-agent reach", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+
+  const chrome = fakeExtension(d.relay, "", [tab(11), tab(12)]);
+  const titan = fakeExtension(d.engineRelay, "engine:titan", [tab(11, "https://shared.test/a")]);
+  const terra = fakeExtension(d.engineRelay, "engine:terra", [tab(21)]);
+  await Promise.all([chrome.opened, titan.opened, terra.opened]);
+
+  // Wrong relay for the browser kind is refused at the upgrade.
+  await assert.rejects(fakeExtension(d.relay, "engine:titan", []).opened, /refused 400/);
+  await assert.rejects(fakeExtension(d.engineRelay, "", []).opened, /refused 400/);
+
+  const titanBridge = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "titan" });
+  t.after(() => titanBridge.close());
+  assert.equal(titanBridge.sub.ok, true);
+  assert.equal(titanBridge.sub.result.protocolVersion, DAEMON_PROTOCOL_VERSION);
+
+  // Merged list: chrome + titan's engine browser, tagged; never terra's.
+  const merged = await titanBridge.call({ type: "list_tabs" });
+  assert.equal(merged.ok, true);
+  const byBrowser = merged.result.map((x) => [x.browser, x.id]);
+  const engineIds = merged.result.filter((x) => x.browser === "engine").map((x) => x.id);
+  assert.deepEqual(byBrowser.filter(([b]) => b === "chrome"), [["chrome", 11], ["chrome", 12]]);
+  assert.equal(engineIds.length, 1);
+  const titanTab = engineIds[0];
+  assert.ok(titanTab > TAB_ID_STRIDE);
+  assert.equal(titanTab % TAB_ID_STRIDE, 11, "same local id as a chrome tab, distinct global id");
+
+  // Explicit browser filter.
+  const onlyEngine = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+  assert.deepEqual(onlyEngine.result.map((x) => x.id), [titanTab]);
+
+  // Claim + exec route to titan's socket with the LOCAL id.
+  assert.equal((await titanBridge.call({ type: "switch_tab", tabId: titanTab })).ok, true);
+  const ex = await titanBridge.call({
+    type: "exec",
+    tabId: titanTab,
+    command: { kind: "evaluate", expression: "1" },
+  });
+  assert.equal(ex.ok, true);
+  assert.deepEqual(ex.result, { tabSeen: 11 });
+  assert.ok(titan.requests.some((r) => r.command.kind === "evaluate" && r.tabId === 11));
+  assert.ok(!chrome.requests.some((r) => r.command.kind === "evaluate"));
+  // The claim's indicator went to titan's browser only.
+  await waitFor(() => titan.requests.some((r) => r.command.kind === "indicator_state" && r.tabId === 11));
+  assert.ok(!chrome.requests.some((r) => r.command.kind === "indicator_state"));
+
+  // Lease-free cookie read goes to the engine browser for a held engine host.
+  const ck = await titanBridge.call({ type: "cookies", filter: { url: "https://shared.test/x" } });
+  assert.equal(ck.ok, true);
+  assert.ok(titan.requests.some((r) => r.command.kind === "cookies"));
+  // …and to chrome for any other host.
+  await titanBridge.call({ type: "cookies", filter: { url: "https://elsewhere.test/" } });
+  assert.ok(chrome.requests.some((r) => r.command.kind === "cookies"));
+
+  // Terra's engine tab is out of titan's reach: refused before any hop.
+  const terraTab = new BrowserIndex().toGlobal("engine:terra", 21);
+  const denied = await titanBridge.call({ type: "switch_tab", tabId: terraTab });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.kind, "not_agent_page");
+  assert.equal((await titanBridge.call({ type: "exec", tabId: terraTab, command: { kind: "evaluate", expression: "1" } })).kind, "not_agent_page");
+  assert.equal(terra.requests.filter((r) => r.command.kind !== "tabs_query").length, 0);
+
+  // A pre-version bridge (no version, no agent id) sees exactly chrome.
+  const oldBridge = await fakeBridge(d.endpoint);
+  t.after(() => oldBridge.close());
+  assert.equal(oldBridge.sub.ok, true);
+  const oldList = await oldBridge.call({ type: "list_tabs" });
+  assert.deepEqual(oldList.result.map((x) => x.id), [11, 12]);
+  assert.equal((await oldBridge.call({ type: "switch_tab", tabId: titanTab })).kind, "not_agent_page");
+
+  // Per-browser disconnect: titan's engine browser goes away, chrome stays.
+  titan.ws.close();
+  await waitFor(async () => {
+    const r = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+    return !r.ok && /engine browser not connected/.test(r.error) && r.kind === "extension_disconnected" ? r : null;
+  });
+  const stillChrome = await titanBridge.call({ type: "list_tabs", browser: "chrome" });
+  assert.equal(stillChrome.ok, true);
+  // auto with chrome up stays on chrome.
+  const auto = await titanBridge.call({ type: "list_tabs", browser: "auto" });
+  assert.deepEqual(auto.result.map((x) => x.browser), ["chrome", "chrome"]);
+
+  // Replace-on-reconnect is per browser: a second chrome socket replaces the
+  // first without touching terra's.
+  const chrome2 = fakeExtension(d.relay, "chrome", [tab(13)]);
+  await chrome2.opened;
+  await waitFor(() => chrome.ws.readyState === WebSocket.CLOSED, 5000, "old chrome socket replaced");
+  assert.equal(terra.ws.readyState, WebSocket.OPEN);
+  chrome2.ws.close();
+  terra.ws.close();
+});
+
+test("live daemon: shutdown is honoured only from a strictly newer bridge", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+
+  const same = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+  const refused = await same.call({ type: "shutdown", reason: "test" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.kind, "shutdown_refused");
+  const old = await fakeBridge(d.endpoint);
+  assert.equal((await old.call({ type: "shutdown" })).kind, "shutdown_refused");
+  assert.equal(d.child.exitCode, null, "daemon still running");
+
+  const newer = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION + 1 });
+  const ok = await newer.call({ type: "shutdown", reason: "test upgrade" });
+  assert.equal(ok.ok, true);
+  assert.equal(await d.exited, 0);
+  assert.equal(existsSync(join(d.dir, "daemon.port")), false, "endpoint files removed on shutdown");
+  same.close();
+  old.close();
+  newer.close();
+});
+
+/** Run `fn` with the relay env pointed at the test daemon's ports (never 9223/9224). */
+async function withRelayEnv(d, fn) {
+  const saved = {
+    relay: process.env.BROWSER_AUTOMATION_MCP_RELAY_PORT,
+    engine: process.env.BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT,
+  };
+  process.env.BROWSER_AUTOMATION_MCP_RELAY_PORT = String(d.relay);
+  process.env.BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT = String(d.engineRelay);
+  try {
+    return await fn();
+  } finally {
+    if (saved.relay === undefined) delete process.env.BROWSER_AUTOMATION_MCP_RELAY_PORT;
+    else process.env.BROWSER_AUTOMATION_MCP_RELAY_PORT = saved.relay;
+    if (saved.engine === undefined) delete process.env.BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT;
+    else process.env.BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT = saved.engine;
+  }
+}
+
+/** Stop a daemon spawned by the code under test, via the versioned path. */
+async function stopSpawned(dir, ep) {
+  const killer = await fakeBridge(ep, { protocolVersion: DAEMON_PROTOCOL_VERSION + 1 });
+  assert.equal((await killer.call({ type: "shutdown" })).ok, true);
+  killer.close();
+  await waitFor(() => !existsSync(join(dir, "daemon.port")), 5000, "spawned daemon exit");
+}
+
+test("live daemon: replaceDaemon holds the lock; an old-build bridge reconnecting meanwhile waits and joins the new daemon", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const { replaceDaemon, ensureDaemon } = await import("../../dist/test-exports.mjs");
+  await withRelayEnv(d, async () => {
+    const newer = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION + 1 });
+    let lockDuringShutdown = false;
+    let oldBridgeRecovery;
+    const fresh = await replaceDaemon(d.dir, ENTRY, d.endpoint, async () => {
+      lockDuringShutdown = existsSync(join(d.dir, "daemon.lock"));
+      const r = await newer.call({ type: "shutdown", reason: "test" });
+      if (!r.ok) throw new Error(r.error);
+      // An old-build bridge loses its socket as the old daemon exits and runs
+      // the same ensureDaemon recovery it always has — while we hold the lock.
+      await d.exited;
+      oldBridgeRecovery = ensureDaemon(d.dir, ENTRY);
+    });
+    newer.close();
+    assert.equal(lockDuringShutdown, true, "lock taken before the shutdown request");
+    assert.equal(d.child.exitCode, 0);
+    assert.notEqual(fresh.port, d.endpoint.port);
+    const recovered = await oldBridgeRecovery;
+    assert.deepEqual(recovered, fresh, "the old bridge waited on the lock and joined the new daemon");
+    const b = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+    assert.equal(b.sub.result.protocolVersion, DAEMON_PROTOCOL_VERSION);
+    const old = await fakeBridge(recovered);
+    assert.equal(old.sub.ok, true, "an old-build bridge subscribes to the new daemon unchanged");
+    b.close();
+    old.close();
+    const journal = readFileSync(join(d.dir, "liveness.jsonl"), "utf8");
+    assert.match(journal, /"event":"daemon_takeover"[^\n]*"from":"older_version"/);
+    await stopSpawned(d.dir, fresh);
+  });
+});
+
+/** A TCP server that accepts our token, answers like a daemon, and never exits on shutdown. */
+function stuckDaemon(token) {
+  return new Promise((resolve) => {
+    const srv = createServer((sock) => {
+      let buf = "";
+      sock.on("data", (dta) => {
+        buf += dta;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const req = JSON.parse(buf.slice(0, i));
+          buf = buf.slice(i + 1);
+          sock.write(JSON.stringify({ id: req.id, ok: req.token === undefined || req.token === token, result: { ok: true } }) + "\n");
+        }
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+}
+
+test("replaceDaemon: an old daemon that keeps its port is left running, endpoint restored, lock released", async (t) => {
+  const { replaceDaemon } = await import("../../dist/test-exports.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-stuck-"));
+  const srv = await stuckDaemon("tok");
+  t.after(() => (srv.close(), rmSync(dir, { recursive: true, force: true })));
+  const ep = { port: srv.address().port, token: "tok" };
+  writeFileSync(join(dir, "daemon.port"), String(ep.port));
+  writeFileSync(join(dir, "subscribe.token"), ep.token);
+  await assert.rejects(
+    replaceDaemon(dir, ENTRY, ep, async () => {}, 300),
+    /did not exit.*left running/,
+  );
+  assert.equal(existsSync(join(dir, "daemon.lock")), false, "lock released");
+  assert.equal(readFileSync(join(dir, "daemon.port"), "utf8"), String(ep.port), "endpoint restored");
+});
+
+// ─── pre-version takeover ────────────────────────────────────────────
+
+test("OS lookup parsers find the listener and recognise a daemon command line", () => {
+  const netstat = [
+    "Active Connections",
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    127.0.0.1:5000         127.0.0.1:61000        ESTABLISHED     111",
+    "  TCP    127.0.0.1:5000         0.0.0.0:0              ABHÖREN         222",
+    "  TCP    127.0.0.1:50000        0.0.0.0:0              LISTENING       333",
+  ].join("\r\n");
+  assert.equal(parseNetstatListeningPid(netstat, 5000), 222, "listener by address, state word localized");
+  assert.equal(parseNetstatListeningPid(netstat, 5001), null);
+  assert.equal(parseLsofPid("4242\n"), 4242);
+  assert.equal(parseLsofPid("1\n2\n"), null, "ambiguous → no pid");
+  assert.equal(parseLsofPid(""), null);
+  const ss = 'LISTEN 0 511 127.0.0.1:5000 0.0.0.0:* users:(("node",pid=777,fd=21))\nLISTEN 0 511 127.0.0.1:50000 0.0.0.0:* users:(("x",pid=9,fd=1))';
+  assert.equal(parseSsListeningPid(ss, 5000), 777);
+  assert.equal(parseSsListeningPid(ss, 6000), null);
+  assert.equal(looksLikeDaemonCommandLine('"C:\\node.exe" C:\\x\\dist\\index.js --daemon'), true);
+  assert.equal(looksLikeDaemonCommandLine("host.exe run-mcp browser-automation-mcp --daemon"), true);
+  assert.equal(looksLikeDaemonCommandLine("node index.js --daemonize"), false);
+  assert.equal(looksLikeDaemonCommandLine(null), false);
+});
+
+/** A stand-in pre-version daemon: a node process listening on a free port, args as given. */
+async function fakeOldDaemon(extraArgs) {
+  const script =
+    'const s=require("net").createServer(c=>c.on("data",()=>{}));s.listen(0,"127.0.0.1",()=>console.log(s.address().port));';
+  const child = spawn(process.execPath, ["-e", script, "--", ...extraArgs], { stdio: ["ignore", "pipe", "ignore"] });
+  const exited = new Promise((r) => child.once("exit", (code, sig) => r(sig ?? code)));
+  const port = await new Promise((r) => child.stdout.once("data", (dta) => r(Number(String(dta).trim()))));
+  return { child, port, exited };
+}
+
+test("pre-version takeover: OS-verified daemon on the port is stopped and replaced, and journalled", async (t) => {
+  const d = await startDaemon(); // only for its free relay ports; stopped first
+  const relayPorts = { relay: d.relay, engineRelay: d.engineRelay };
+  await d.stop();
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-takeover-"));
+  const old = await fakeOldDaemon(["--daemon"]);
+  t.after(() => {
+    if (old.child.exitCode === null) old.child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ep = { port: old.port, token: "old-token" };
+  writeFileSync(join(dir, "daemon.port"), String(ep.port));
+  writeFileSync(join(dir, "subscribe.token"), ep.token);
+  const { takeOverPreVersionDaemon } = await import("../../dist/test-exports.mjs");
+  await withRelayEnv(relayPorts, async () => {
+    const fresh = await takeOverPreVersionDaemon(dir, ENTRY, ep);
+    await old.exited;
+    assert.notEqual(old.child.exitCode, 0, "old daemon was terminated");
+    assert.notEqual(fresh.port, ep.port);
+    const b = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+    assert.equal(b.sub.result.protocolVersion, DAEMON_PROTOCOL_VERSION);
+    b.close();
+    const journal = readFileSync(join(dir, "liveness.jsonl"), "utf8");
+    assert.match(journal, new RegExp(`"event":"daemon_takeover"[^\\n]*"from":"pre_version"[^\\n]*"oldPid":${old.child.pid}`));
+    await stopSpawned(dir, fresh);
+  });
+});
+
+test("pre-version takeover: a listener without --daemon is left alone, endpoint restored, lock released", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-takeover-no-"));
+  const other = await fakeOldDaemon(["--not-a-daemon"]);
+  t.after(() => {
+    other.child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ep = { port: other.port, token: "tok" };
+  writeFileSync(join(dir, "daemon.port"), String(ep.port));
+  writeFileSync(join(dir, "subscribe.token"), ep.token);
+  const { takeOverPreVersionDaemon } = await import("../../dist/test-exports.mjs");
+  await assert.rejects(takeOverPreVersionDaemon(dir, ENTRY, ep), /left running: .*does not run with --daemon/);
+  assert.equal(other.child.exitCode, null, "process untouched");
+  assert.equal(readFileSync(join(dir, "daemon.port"), "utf8"), String(ep.port));
+  assert.equal(readFileSync(join(dir, "subscribe.token"), "utf8"), ep.token);
+  assert.equal(existsSync(join(dir, "daemon.lock")), false);
+  // A failed lookup is treated the same way.
+  await assert.rejects(
+    takeOverPreVersionDaemon(dir, ENTRY, ep, {
+      findListeningPid: async () => null,
+      commandLineOf: async () => assert.fail("not reached"),
+    }),
+    /no process found listening/,
+  );
+  assert.equal(existsSync(join(dir, "daemon.port")), true);
+});
+
+test("server instructions mention the two browsers only with a host browser identity", () => {
+  assert.equal(serverInstructions(false), SERVER_INSTRUCTIONS);
+  assert.doesNotMatch(SERVER_INSTRUCTIONS, /engine/);
+  assert.match(serverInstructions(true), /Two browsers: "chrome"/);
+});

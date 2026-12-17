@@ -2,8 +2,6 @@ import { createServer, Server, Socket } from "node:net";
 import {
   mkdirSync,
   writeFileSync,
-  readFileSync,
-  existsSync,
   unlinkSync,
   appendFileSync,
   statSync,
@@ -25,12 +23,28 @@ import {
   TabId,
   TabEnvState,
   resolveExtPort,
+  resolveEngineExtPort,
   DAEMON_PORT_FILE,
   DAEMON_TOKEN_FILE,
+  DAEMON_PROTOCOL_VERSION,
   BROWSER_EXTENSION_ORIGIN,
 } from "../protocol";
 import { TabLeaseManager } from "./leases";
 import { inferExtTimeout } from "./timeouts";
+import {
+  BrowserIndex,
+  BrowserKey,
+  CHROME_KEY,
+  globalizeEnv,
+  globalizeResult,
+  globalizeTab,
+  hostMatches,
+  isValidHostBrowserId,
+  kindOfKey,
+  parseBrowserParam,
+  reachableKeys,
+  resolveChoice,
+} from "./browsers";
 
 /**
  * Recovery hint surfaced when the WebSocket between the daemon and the MV3
@@ -42,10 +56,14 @@ import { inferExtTimeout } from "./timeouts";
 const EXT_DISCONNECT_RECOVERY_HINT =
   "extension not connected — reload the Browser Automation Bridge extension at chrome://extensions";
 
+/** Same shape for an engine browser: the engine owns its lifecycle, not the user. */
+const ENGINE_DISCONNECT_RECOVERY_HINT =
+  "the engine browser is not connected — the host application starts it; retry shortly, and if it stays down ask the user to check the host application";
+
 /**
  * Chrome tab-group title prefix when an agent claims a tab. Default "Automation"
  * keeps the MCP shippable as a generic standalone tool. Host platforms (e.g.
- * Earthling) can override via the `BROWSER_EXTENSION_TAB_GROUP_LABEL` env var
+ * a host application) can override via the `BROWSER_EXTENSION_TAB_GROUP_LABEL` env var
  * to brand the user-visible tab grouping without forking the MCP — set it in
  * the host's `.mcp.json` env block for `browser-automation-mcp`. The daemon
  * reads it once at startup and stamps it onto every `IndicatorState` so the
@@ -62,6 +80,10 @@ interface BridgeClient {
   sessionId: string;
   agentLabel?: string;
   buffer: string;
+  /** Absent for pre-version bridges (served chrome-only, exactly as before). */
+  protocolVersion?: number;
+  /** Host browser identity; unlocks this bridge's own engine browser. */
+  hostBrowserId?: string;
 }
 
 export async function startDaemon(runtimeDir: string): Promise<void> {
@@ -80,7 +102,11 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   const leases = new TabLeaseManager();
 
   const bySession = new Map<string, BridgeClient>();
-  let extSocket: WebSocket | null = null;
+  // One socket per browser: "chrome" (the user's Chrome) and each
+  // "engine:<hostBrowserId>". Replace-on-reconnect is per browser key.
+  const extSockets = new Map<BrowserKey, WebSocket>();
+  const browserIdx = new BrowserIndex();
+  let shuttingDown = false;
   const pendingExt = new Map<string, (m: ExtResponse) => void>();
   const tabsCache = new Map<TabId, TabInfo>();
   /**
@@ -126,9 +152,13 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
    * "extension not connected" error so the agent sees the probable cause
    * (SW killed? daemon replaced it? clean close?) and how stale it is.
    */
-  let lastExtDisconnect: { at: number; cause: string } | null = null;
+  const lastExtDisconnect = new Map<BrowserKey, { at: number; cause: string }>();
+
+  const isConnected = (key: BrowserKey): boolean =>
+    extSockets.get(key)?.readyState === WebSocket.OPEN;
 
   const extPort = resolveExtPort();
+  const engineExtPort = resolveEngineExtPort();
   // Fail-fast on bind failure: another daemon already owns the relay port. Track a `wsStarted`
   // flag flipped inside `listening` so any pre-listening error (EADDRINUSE, EACCES, …) is fatal,
   // while post-listening errors stay logged-and-ignored as before.
@@ -141,8 +171,12 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     // any malicious page that finds the loopback port — no user-visible token needed.
     verifyClient: (info, done) => {
       const origin = info.origin;
-      if (origin === BROWSER_EXTENSION_ORIGIN) {
+      const browser = parseBrowserParam(info.req.url, "chrome");
+      if (origin === BROWSER_EXTENSION_ORIGIN && browser.ok) {
         done(true);
+      } else if (origin === BROWSER_EXTENSION_ORIGIN && !browser.ok) {
+        console.error(`[daemon] rejecting WS on chrome relay: ${browser.reason}`);
+        done(false, 400, browser.reason);
       } else {
         console.error(
           `[daemon] rejecting WS connection from origin: ${origin || "(none)"}`,
@@ -164,36 +198,82 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     }
     console.error(`[daemon] WebSocketServer error: ${err.message}`);
   });
-  wss.on("connection", (ws) => {
-    if (extSocket) {
-      journal("ext_ws_replaced");
-      extSocket.close(4002, "replaced");
+  wss.on("connection", (ws, req) => {
+    const browser = parseBrowserParam(req.url, "chrome");
+    onExtConnection(ws, browser.ok ? browser.key : CHROME_KEY);
+  });
+
+  // Engine relay: only engine-role extensions dial it (`?browser=engine:<id>`),
+  // and only a versioned daemon opens it — an old daemon never answers them,
+  // and they can never displace the user's Chrome socket on the chrome relay.
+  // Bind failure is non-fatal: the user's Chrome keeps working without it.
+  const engineWss = new WebSocketServer({
+    port: engineExtPort,
+    host: "127.0.0.1",
+    verifyClient: (info, done) => {
+      const browser = parseBrowserParam(info.req.url, "engine");
+      if (info.origin !== BROWSER_EXTENSION_ORIGIN) {
+        console.error(
+          `[daemon] rejecting engine WS from origin: ${info.origin || "(none)"}`,
+        );
+        done(false, 401, "unauthorized origin");
+      } else if (!browser.ok) {
+        console.error(`[daemon] rejecting engine WS: ${browser.reason}`);
+        done(false, 400, browser.reason);
+      } else done(true);
+    },
+  });
+  engineWss.on("error", (err) => {
+    console.error(
+      `[daemon] engine relay ws://127.0.0.1:${engineExtPort} unavailable: ${err.message}`,
+    );
+    journal("engine_relay_error", { port: engineExtPort, error: err.message });
+  });
+  engineWss.on("connection", (ws, req) => {
+    const browser = parseBrowserParam(req.url, "engine");
+    if (!browser.ok) {
+      ws.close(4003, browser.reason);
+      return;
     }
-    journal("ext_ws_open");
-    extSocket = ws;
+    onExtConnection(ws, browser.key);
+  });
+
+  function onExtConnection(ws: WebSocket, key: BrowserKey): void {
+    // Chrome keeps the historical journal shape; engine sockets are tagged.
+    const tag = key === CHROME_KEY ? {} : { browser: key };
+    browserIdx.indexOf(key);
+    const prior = extSockets.get(key);
+    if (prior) {
+      journal("ext_ws_replaced", tag);
+      prior.close(4002, "replaced");
+    }
+    journal("ext_ws_open", tag);
+    extSockets.set(key, ws);
     ws.on("error", (err) => {
-      console.error(`[daemon] extension WS error: ${err.message}`);
-      journal("ext_ws_error", { error: err.message });
+      console.error(`[daemon] extension WS error (${key}): ${err.message}`);
+      journal("ext_ws_error", { ...tag, error: err.message });
     });
     ws.on("message", (raw) => {
-      handleExtMessage(String(raw));
+      handleExtMessage(key, String(raw));
     });
     ws.on("close", (code, reason) => {
       const cause = `ws close ${code}${reason?.length ? ` (${reason.toString()})` : ""}`;
-      journal("ext_ws_close", { code, reason: reason?.toString() || "" });
-      if (extSocket === ws) {
-        extSocket = null;
-        lastExtDisconnect = { at: Date.now(), cause };
+      journal("ext_ws_close", { ...tag, code, reason: reason?.toString() || "" });
+      if (extSockets.get(key) === ws) {
+        extSockets.delete(key);
+        lastExtDisconnect.set(key, { at: Date.now(), cause });
       }
     });
-    rebroadcastIndicators();
-  });
+    rebroadcastIndicators(key);
+  }
 
   // Extension service workers are wiped on every reload; their per-tab Maps come back empty.
   // Daemon leases survive, so on each fresh WS connect we re-emit them so the extension can
-  // rehydrate its tab-group colours and in-page indicator state.
-  function rebroadcastIndicators(): void {
+  // rehydrate its tab-group colours and in-page indicator state. Per browser: only the
+  // reconnecting browser's leases are re-sent to it.
+  function rebroadcastIndicators(key: BrowserKey): void {
     for (const lease of leases.all()) {
+      if (browserIdx.fromGlobal(lease.tabId).key !== key) continue;
       pushIndicator(lease.tabId, {
         state: "leased",
         agentLabel: lease.agentLabel,
@@ -201,7 +281,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     }
   }
 
-  function handleExtMessage(text: string): void {
+  function handleExtMessage(key: BrowserKey, text: string): void {
     let msg: ExtMessage;
     try {
       msg = JSON.parse(text);
@@ -217,10 +297,22 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       }
       return;
     }
-    handleExtEvent(msg as ExtEvent);
+    handleExtEvent(key, msg as ExtEvent);
   }
 
-  function handleExtEvent(ev: ExtEvent): void {
+  function handleExtEvent(key: BrowserKey, raw: ExtEvent): void {
+    // Translate the browser's own tab ids into the global namespace first.
+    const g = (id: TabId) => browserIdx.toGlobal(key, id);
+    let ev: ExtEvent = raw;
+    if (raw.type === "tab_created" || raw.type === "tab_updated")
+      ev = { ...raw, tab: globalizeTab(browserIdx, key, raw.tab) };
+    else if (raw.type === "tab_closed") ev = { ...raw, tabId: g(raw.tabId) };
+    else if (raw.type === "popup_opened")
+      ev = {
+        ...raw,
+        openerTabId: g(raw.openerTabId),
+        tab: globalizeTab(browserIdx, key, raw.tab),
+      };
     if (ev.type === "tab_created" || ev.type === "tab_updated") {
       tabsCache.set(ev.tab.id, ev.tab);
     } else if (ev.type === "tab_closed") {
@@ -229,6 +321,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       envByTab.delete(ev.tabId);
     } else if (ev.type === "hello") {
       journal("ext_hello", {
+        ...(key === CHROME_KEY ? {} : { browser: key }),
         version: ev.version,
         swStartedAt: ev.swStartedAt,
       });
@@ -259,7 +352,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
 
   function pushIndicator(tabId: TabId, state: IndicatorState): void {
     // Stamp the host-configured brand label on every indicator push. The
-    // extension uses this for the Chrome tab-group title (e.g. "Earthling — Anjuman").
+    // extension uses this for the Chrome tab-group title (e.g. "Acme — Alice").
     // Caller-supplied tabGroupBrand wins so future callers can override per push.
     const decorated: IndicatorState = {
       tabGroupBrand: TAB_GROUP_BRAND,
@@ -270,33 +363,65 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     );
   }
 
-  function sendExt(command: ExtCommand, tabId?: TabId): Promise<unknown> {
+  /**
+   * Send a command to one browser. `tabId` is a GLOBAL tab id and picks the
+   * browser; without one, `key` does (default chrome). The extension only ever
+   * sees its own tab ids; results and env come back globalized.
+   */
+  function sendExt(
+    command: ExtCommand,
+    tabId?: TabId,
+    keyOverride?: BrowserKey,
+  ): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!extSocket || extSocket.readyState !== WebSocket.OPEN) {
+      let key: BrowserKey = keyOverride ?? CHROME_KEY;
+      let localTabId: TabId | undefined;
+      if (tabId !== undefined) {
+        const loc = browserIdx.fromGlobal(tabId);
+        if (!loc.key) {
+          reject(notAgentPage(tabId));
+          return;
+        }
+        key = loc.key;
+        localTabId = loc.localId;
+      }
+      let wire = command;
+      if (command.kind === "tabs_remove")
+        wire = { ...command, tabId: browserIdx.fromGlobal(command.tabId).localId };
+      const sock = extSockets.get(key);
+      if (!sock || sock.readyState !== WebSocket.OPEN) {
         // Fold in the last-known disconnect cause + age — "SW closed 4s ago"
         // reads very differently from "closed 2h ago" (dead extension).
-        const since = lastExtDisconnect
-          ? ` (last disconnect: ${lastExtDisconnect.cause}, ${Math.round((Date.now() - lastExtDisconnect.at) / 1000)}s ago)`
+        const last = lastExtDisconnect.get(key);
+        const since = last
+          ? ` (last disconnect: ${last.cause}, ${Math.round((Date.now() - last.at) / 1000)}s ago)`
           : "";
-        const err: any = new Error(`extension not connected${since}`);
+        const engine = key !== CHROME_KEY;
+        const err: any = new Error(
+          `${engine ? "engine browser" : "extension"} not connected${since}`,
+        );
         err.kind = "extension_disconnected";
         err.tabId = tabId;
-        err.recovery = EXT_DISCONNECT_RECOVERY_HINT;
-        err.hint = EXT_DISCONNECT_RECOVERY_HINT;
+        err.recovery = engine ? ENGINE_DISCONNECT_RECOVERY_HINT : EXT_DISCONNECT_RECOVERY_HINT;
+        err.hint = err.recovery;
         reject(err);
         return;
       }
       const id = randomBytes(8).toString("hex");
-      const req: ExtRequest = { id, tabId, command };
+      const req: ExtRequest = { id, tabId: localTabId, command: wire };
       pendingExt.set(id, (m) => {
         // Environment passthrough: the extension stamps per-tab env state on
         // BOTH ok and error responses; park it for the enclosing bridge exec
         // to consume (handleBridgeLine) since `resolve(m.result)` drops the
         // envelope.
-        if (m.env && tabId !== undefined) envByTab.set(tabId, m.env);
-        if (m.ok) resolve(m.result);
+        if (m.env && tabId !== undefined)
+          envByTab.set(tabId, globalizeEnv(browserIdx, key, m.env));
+        if (m.ok) resolve(globalizeResult(browserIdx, key, command.kind, m.result));
         else {
           const err: any = new Error(m.error);
+          // Refusal codes from an engine-role extension's guard (e.g.
+          // not_agent_page, engine_unconfirmed) ride out as the error kind.
+          if (m.code) err.kind = m.code;
           // Extension-side timeouts often mean a CDP attach is wedged; surface
           // the same recovery hint shape.
           if (/timeout/i.test(m.error)) {
@@ -317,7 +442,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           reject(err);
         }
       }, inferExtTimeout(command));
-      extSocket!.send(JSON.stringify(req));
+      sock.send(JSON.stringify(req));
     });
   }
 
@@ -431,37 +556,118 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         if (req.token !== token) throw new Error("bad token");
         client.sessionId = req.sessionId;
         client.agentLabel = req.agentLabel;
+        client.protocolVersion =
+          typeof req.protocolVersion === "number" ? req.protocolVersion : undefined;
+        client.hostBrowserId = isValidHostBrowserId(req.hostBrowserId) ? req.hostBrowserId : undefined;
         bySession.set(req.sessionId, client);
         journal("bridge_subscribe", {
           sessionId: req.sessionId,
           agentLabel: req.agentLabel,
+          ...(client.protocolVersion !== undefined
+            ? { protocolVersion: client.protocolVersion }
+            : {}),
+          ...(client.hostBrowserId ? { hostBrowserId: client.hostBrowserId } : {}),
         });
-        return { ok: true };
+        // Pre-version bridges ignore the extra fields; versioned bridges read
+        // protocolVersion to decide whether to replace this daemon.
+        return { ok: true, protocolVersion: DAEMON_PROTOCOL_VERSION, pid: process.pid };
+      }
+      case "shutdown": {
+        // Only a subscribed, STRICTLY NEWER bridge may take this daemon down,
+        // so an older bridge can never break a newer daemon, and two bridges
+        // of the same version never fight.
+        if (!client.sessionId) throw new Error("subscribe first");
+        const theirs = client.protocolVersion ?? 0;
+        if (theirs <= DAEMON_PROTOCOL_VERSION) {
+          const e: any = new Error(
+            `shutdown refused: requester protocol ${theirs} is not newer than daemon protocol ${DAEMON_PROTOCOL_VERSION}`,
+          );
+          e.kind = "shutdown_refused";
+          throw e;
+        }
+        if (shuttingDown) {
+          const e: any = new Error("daemon is already shutting down");
+          e.kind = "shutdown_in_progress";
+          throw e;
+        }
+        shuttingDown = true;
+        journal("daemon_shutdown", {
+          sessionId: client.sessionId,
+          requesterVersion: theirs,
+          reason: req.reason,
+        });
+        // Reply first, then exit: endpoint files go first so no bridge
+        // dials a dying daemon; the requester holds daemon.lock meanwhile.
+        setTimeout(() => {
+          cleanup();
+          process.exit(0);
+        }, 50);
+        return { ok: true, shuttingDown: true };
       }
       case "list_tabs": {
-        const all = (await sendExt({
-          kind: "tabs_query",
-          query: req.query,
-        })) as TabInfo[];
-        return all.map(annotateLease);
+        // Explicit browser → that browser only. No browser (pre-version
+        // bridges, or a merged view) → every connected browser the session
+        // may reach, tagged with `browser`. Old bridges reach only chrome.
+        let keys: BrowserKey[];
+        if (req.browser) {
+          const r = resolveChoice(req.browser, client.hostBrowserId, isConnected);
+          if (!r.ok) throw new Error(r.error);
+          keys = [r.key];
+        } else {
+          keys = reachableKeys(client.hostBrowserId).filter(isConnected);
+          if (keys.length === 0) keys = [CHROME_KEY]; // surfaces "not connected"
+        }
+        const lists = await Promise.allSettled(
+          keys.map((k) =>
+            sendExt({ kind: "tabs_query", query: req.query }, undefined, k),
+          ),
+        );
+        if (lists.every((l) => l.status === "rejected"))
+          throw (lists[0] as PromiseRejectedResult).reason;
+        return lists
+          .flatMap((l) => (l.status === "fulfilled" ? (l.value as TabInfo[]) : []))
+          .map(annotateLease);
       }
       case "fetch": {
         // Lease-free privileged HTTP — no tabId, no debugger. Cookies attach
         // by origin (SW is first-party under <all_urls>), never carries env.
-        return sendExt({ kind: "fetch", req: req.req });
+        return sendExt(
+          { kind: "fetch", req: req.req },
+          undefined,
+          dataBrowserFor(client, req.req.url),
+        );
       }
       case "cookies": {
         // Lease-free cookie read by origin/domain (default store).
-        return sendExt({ kind: "cookies", filter: req.filter });
+        return sendExt(
+          { kind: "cookies", filter: req.filter },
+          undefined,
+          dataBrowserFor(client, req.filter.url, req.filter.domain),
+        );
       }
       case "open_tab": {
-        const tab = (await sendExt({
-          kind: "tabs_create",
-          url: req.url,
-          background: req.background !== false,
-          windowId: req.windowId,
-          incognito: req.incognito,
-        })) as TabInfo & {
+        const r = resolveChoice(req.browser, client.hostBrowserId, isConnected, {
+          preferEngine: !!req.show,
+        });
+        if (!r.ok) throw new Error(r.error);
+        const engine = r.key !== CHROME_KEY;
+        if (engine && req.incognito)
+          throw new Error(
+            "the engine browser has no incognito mode — open the tab without incognito, or use browser:\"chrome\"",
+          );
+        const tab = (await sendExt(
+          {
+            kind: "tabs_create",
+            url: req.url,
+            // show on Chrome = today's foreground tab (active in its window).
+            background: req.show ? false : req.background !== false,
+            windowId: engine ? undefined : req.windowId,
+            incognito: req.incognito,
+            ...(engine && req.show ? { show: true } : {}),
+          },
+          undefined,
+          r.key,
+        )) as TabInfo & {
           navigated?: boolean;
           settledAt?: number;
           previousActiveTab: { id: TabId; title: string; url: string } | null;
@@ -472,6 +678,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           title: tab.title,
           windowId: tab.windowId,
           active: tab.active,
+          browser: kindOfKey(r.key),
         });
         leases.claim(tab.id, client.sessionId, client.agentLabel);
         pushIndicator(tab.id, {
@@ -481,6 +688,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return annotateLease(tab);
       }
       case "close_tab": {
+        assertReachable(client, req.tabId);
         await sendExt({ kind: "tabs_remove", tabId: req.tabId });
         leases.dropTab(req.tabId);
         tabsCache.delete(req.tabId);
@@ -496,11 +704,12 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         //   - lookup threw              → null + previousActiveTabError
         // Cosmetic capture must not fail the claim — that's an existing
         // invariant — but the error surfaces alongside the success result.
+        const tabKey = assertReachable(client, req.tabId);
         let previousActiveTab: { id: TabId; title: string; url: string } | null = null;
         let previousActiveTabError: string | undefined;
         try {
           previousActiveTab =
-            ((await sendExt({ kind: "get_focused_tab" })) as
+            ((await sendExt({ kind: "get_focused_tab" }, undefined, tabKey)) as
               | { id: TabId; title: string; url: string }
               | null) ?? null;
         } catch (e: any) {
@@ -539,6 +748,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           }
           return { released };
         }
+        assertReachable(client, req.tabId);
         const ok = leases.release(req.tabId, client.sessionId);
         if (ok) {
           pushIndicator(req.tabId, { state: "released" });
@@ -547,6 +757,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return { released: ok ? [req.tabId] : [] };
       }
       case "exec": {
+        assertReachable(client, req.tabId);
         const lease = leases.requireHolder(req.tabId, client.sessionId);
         if (!lease) {
           const held = leases.get(req.tabId);
@@ -561,6 +772,62 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return await sendExt(req.command, req.tabId);
       }
     }
+  }
+
+  function notAgentPage(tabId: TabId): Error {
+    const e: any = new Error(
+      `tab ${tabId} is not one of this agent's pages — call browser_list_tabs and use a tab it lists`,
+    );
+    e.kind = "not_agent_page";
+    return e;
+  }
+
+  /**
+   * A session reaches only chrome and its own engine browser. A tab id from
+   * another agent's engine browser (or an unknown browser index) is refused
+   * before any lease or extension hop. Returns the tab's browser key.
+   */
+  function assertReachable(client: BridgeClient, tabId: TabId): BrowserKey {
+    const { key } = browserIdx.fromGlobal(tabId);
+    if (!key || !reachableKeys(client.hostBrowserId).includes(key))
+      throw notAgentPage(tabId);
+    return key;
+  }
+
+  /**
+   * Which browser a lease-free fetch/cookie read goes to. The engine browser
+   * when this session holds a lease on an engine tab of that host (that is
+   * the only way its cookies are reachable at all); otherwise the usual
+   * auto rule — chrome while connected, else this agent's engine browser.
+   */
+  function dataBrowserFor(
+    client: BridgeClient,
+    url?: string,
+    domain?: string,
+  ): BrowserKey {
+    if (!isValidHostBrowserId(client.hostBrowserId)) return CHROME_KEY;
+    let host: string | undefined;
+    try {
+      host = url ? new URL(url).hostname : undefined;
+    } catch {
+      host = undefined;
+    }
+    for (const tabId of leases.heldBy(client.sessionId)) {
+      const { key } = browserIdx.fromGlobal(tabId);
+      if (!key || key === CHROME_KEY) continue;
+      const cached = tabsCache.get(tabId);
+      let tabHost = "";
+      try {
+        tabHost = cached ? new URL(cached.url).hostname : "";
+      } catch {
+        tabHost = "";
+      }
+      if (!tabHost) continue;
+      if ((host && host === tabHost) || (domain && hostMatches(tabHost, domain)))
+        return key;
+    }
+    const r = resolveChoice("auto", client.hostBrowserId, isConnected);
+    return r.ok ? r.key : CHROME_KEY;
   }
 
   function annotateLease(t: TabInfo): TabInfo {
@@ -591,10 +858,10 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   writeFileSync(join(runtimeDir, DAEMON_TOKEN_FILE), token, { mode: 0o600 });
 
   console.error(
-    `[daemon] bridges on tcp://127.0.0.1:${tcpPort}, extension on ws://127.0.0.1:${extPort} (origin-gated)`,
+    `[daemon] protocol ${DAEMON_PROTOCOL_VERSION}; bridges on tcp://127.0.0.1:${tcpPort}, Chrome extension on ws://127.0.0.1:${extPort}, engine browsers on ws://127.0.0.1:${engineExtPort} (origin-gated)`,
   );
 
-  const cleanup = () => {
+  function cleanup(): void {
     try {
       unlinkSync(join(runtimeDir, DAEMON_PORT_FILE));
     } catch {
@@ -605,7 +872,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     } catch {
       /* ignore */
     }
-  };
+  }
   process.on("SIGINT", () => {
     cleanup();
     process.exit(0);
@@ -614,16 +881,4 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     cleanup();
     process.exit(0);
   });
-}
-
-export function readDaemonEndpoint(
-  runtimeDir: string,
-): { port: number; token: string } | null {
-  const pf = join(runtimeDir, DAEMON_PORT_FILE);
-  const tf = join(runtimeDir, DAEMON_TOKEN_FILE);
-  if (!existsSync(pf) || !existsSync(tf)) return null;
-  const port = parseInt(readFileSync(pf, "utf8").trim(), 10);
-  const token = readFileSync(tf, "utf8").trim();
-  if (!port || !token) return null;
-  return { port, token };
 }
