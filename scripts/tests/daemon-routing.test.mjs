@@ -11,6 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer, createConnection } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -193,15 +194,18 @@ async function startDaemon() {
 /**
  * Fake extension: answers tabs_query with its own tabs; records every request.
  * `claimable` (local ids) makes it refuse a lease on any other tab, like an
- * engine-role guard.
+ * engine-role guard. `confirmAfterMs` makes it report `engine_confirmed` that
+ * long after connecting, like an engine-role guard confirming; `log` records
+ * that report and every request kind, in order.
  */
-function fakeExtension(port, query, tabs, { claimable } = {}) {
+function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log } = {}) {
   const url = `ws://127.0.0.1:${port}/${query ? `?browser=${query}` : ""}`;
   const ws = new WebSocket(url, { origin: BROWSER_EXTENSION_ORIGIN });
   const requests = [];
   ws.on("message", (raw) => {
     const req = JSON.parse(String(raw));
     requests.push(req);
+    log?.push(req.command.kind);
     if (claimable && req.command.kind === "indicator_state" && req.command.state.state === "leased" && !claimable.includes(req.tabId)) {
       ws.send(JSON.stringify({ id: req.id, ok: false, error: `Tab ${req.tabId} is not one of your pages`, code: "not_agent_page" }));
       return;
@@ -211,12 +215,19 @@ function fakeExtension(port, query, tabs, { claimable } = {}) {
     else if (req.command.kind === "get_focused_tab") result = null;
     else if (req.command.kind === "evaluate") result = { tabSeen: req.tabId };
     else if (req.command.kind === "tabs_remove") result = { closed: req.command.tabId };
+    else if (req.command.kind === "tabs_create")
+      result = { ...(tabs[0] ?? tab(1)), url: req.command.url, previousActiveTab: null };
     ws.send(JSON.stringify({ id: req.id, ok: true, result }));
   });
   const opened = new Promise((resolve, reject) => {
     ws.once("open", () => {
       // Like the real extension: announce its tabs on every connect.
       for (const t of tabs) ws.send(JSON.stringify({ type: "tab_updated", tab: t }));
+      if (confirmAfterMs != null)
+        setTimeout(() => {
+          log?.push("engine_confirmed");
+          ws.send(JSON.stringify({ type: "engine_confirmed" }));
+        }, confirmAfterMs);
       resolve();
     });
     ws.once("unexpected-response", (_req, res) => reject(new Error(`refused ${res.statusCode}`)));
@@ -585,4 +596,180 @@ test("server instructions mention the two browsers only with a host browser iden
   assert.equal(serverInstructions(false), SERVER_INSTRUCTIONS);
   assert.doesNotMatch(SERVER_INSTRUCTIONS, /engine/);
   assert.match(serverInstructions(true), /Two browsers: "chrome"/);
+});
+
+// ─── host browser wake (BROWSER_AUTOMATION_MCP_HOST_WAKE_URL) ────────
+
+test("wake targeting: only calls that would land on the host browser qualify", async () => {
+  const { mayTargetEngine, targetsEngine } = await import("../../dist/test-exports.mjs");
+  // A default list never wakes, whatever is connected.
+  assert.equal(mayTargetEngine({ type: "list_tabs" }), false);
+  assert.equal(targetsEngine({ type: "list_tabs" }, false), false);
+  assert.equal(targetsEngine({ type: "list_tabs", browser: "chrome" }, false), false);
+  assert.equal(targetsEngine({ type: "list_tabs", browser: "engine" }, true), true);
+  // open_tab: explicit engine; auto with show:true; auto with chrome down.
+  const open = (extra) => ({ type: "open_tab", url: "https://a.test/", ...extra });
+  assert.equal(targetsEngine(open({ browser: "engine" }), true), true);
+  assert.equal(targetsEngine(open({ browser: "chrome", show: true }), false), false);
+  assert.equal(targetsEngine(open({ browser: "auto" }), true), false);
+  assert.equal(targetsEngine(open({ browser: "auto", show: true }), true), true);
+  assert.equal(targetsEngine(open({ browser: "auto" }), false), true);
+  // Lease-free data reads and tab-bound calls never wake.
+  assert.equal(mayTargetEngine({ type: "fetch", req: { url: "https://a.test/" } }), false);
+  assert.equal(mayTargetEngine({ type: "cookies", filter: { url: "https://a.test/" } }), false);
+  assert.equal(mayTargetEngine({ type: "switch_tab", tabId: 5 * TAB_ID_STRIDE + 1 }), false);
+});
+
+test("live daemon: the host browser is woken on demand, waited for, and failures are plain", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const { DaemonClient, HOST_BROWSER_START_LIMIT_MS } = await import("../../dist/test-exports.mjs");
+  assert.ok(HOST_BROWSER_START_LIMIT_MS >= 10_000, "one stated limit, long enough for a cold browser start");
+
+  // A stand-in host wake route: POST /wake/<id> runs that id's behaviour.
+  const posts = new Map();
+  const behaviour = new Map();
+  const extensions = [];
+  const host = createHttpServer((req, res) => {
+    const id = decodeURIComponent(req.url.split("/").pop());
+    posts.set(id, (posts.get(id) ?? 0) + 1);
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers.authorization, undefined, "no auth header");
+    Promise.resolve(behaviour.get(id)?.(res)).catch((e) => {
+      res.writeHead(500).end(String(e));
+    });
+  });
+  await new Promise((r) => host.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const x of extensions) x.ws.close();
+    host.close();
+  });
+  const wakeUrl = (id) => `http://127.0.0.1:${host.address().port}/wake/${id}`;
+  const json = (res, status, body, headers = {}) => {
+    res.writeHead(status, { "content-type": "application/json", ...headers });
+    res.end(JSON.stringify(body));
+  };
+  /** The host starts its browser: the engine extension connects, then confirms. */
+  const startsBrowser = (id, { confirmAfterMs = 200, log, delayMs = 0 } = {}) => async (res) => {
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    const ext = fakeExtension(d.engineRelay, `engine:${id}`, [tab(31)], { confirmAfterMs, log });
+    extensions.push(ext);
+    await ext.opened;
+    json(res, 200, { browser: "started" });
+  };
+  const clients = [];
+  t.after(() => clients.forEach((c) => c.close()));
+  const client = async (id, opts = {}) => {
+    const c = new DaemonClient(d.endpoint, "agent", async () => d.endpoint, { hostBrowserId: id, ...opts });
+    await c.connect();
+    clients.push(c);
+    return c;
+  };
+
+  await t.test("default list_tabs never wakes, even with no browser connected", async () => {
+    const c = await client("wake-list", { hostWakeUrl: wakeUrl("wake-list") });
+    await assert.rejects(c.send({ type: "list_tabs" }), /extension not connected/);
+    assert.equal(posts.get("wake-list"), undefined);
+  });
+
+  // The user's Chrome is up from here on.
+  const chrome = fakeExtension(d.relay, "", [tab(11)]);
+  extensions.push(chrome);
+  await chrome.opened;
+
+  await t.test("no wake URL: today's behaviour exactly", async () => {
+    behaviour.set("wake-none", startsBrowser("wake-none"));
+    const c = await client("wake-none");
+    await assert.rejects(
+      c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" }),
+      /engine browser not connected/,
+    );
+    assert.equal(posts.get("wake-none"), undefined);
+    const listed = await c.send({ type: "list_tabs" });
+    assert.deepEqual(listed.map((x) => x.browser), ["chrome"]);
+  });
+
+  await t.test("an explicit engine call wakes the host browser, waits until it is confirmed, then succeeds", async () => {
+    const log = [];
+    behaviour.set("wake-go", startsBrowser("wake-go", { confirmAfterMs: 300, log }));
+    const c = await client("wake-go", { hostWakeUrl: wakeUrl("wake-go") });
+    // Default list: chrome only, no wake.
+    assert.deepEqual((await c.send({ type: "list_tabs" })).map((x) => x.browser), ["chrome"]);
+    assert.equal(posts.get("wake-go"), undefined);
+    const opened = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" });
+    assert.equal(opened.browser, "engine");
+    assert.equal(posts.get("wake-go"), 1);
+    assert.ok(log.indexOf("engine_confirmed") >= 0, "the browser confirmed");
+    assert.ok(log.indexOf("engine_confirmed") < log.indexOf("tabs_create"), "the call waited for confirmation");
+    // Now running: no second wake.
+    await c.send({ type: "list_tabs", browser: "engine" });
+    assert.equal(posts.get("wake-go"), 1);
+  });
+
+  await t.test("auto with show:true wakes the host browser even while Chrome is connected", async () => {
+    behaviour.set("wake-show", startsBrowser("wake-show"));
+    const c = await client("wake-show", { hostWakeUrl: wakeUrl("wake-show") });
+    // auto without show stays on the connected Chrome and wakes nothing.
+    assert.equal((await c.send({ type: "open_tab", url: "https://a.test/", browser: "auto" })).browser, "chrome");
+    assert.equal(posts.get("wake-show"), undefined);
+    const shown = await c.send({ type: "open_tab", url: "https://a.test/", browser: "auto", show: true });
+    assert.equal(shown.browser, "engine");
+    assert.equal(posts.get("wake-show"), 1);
+  });
+
+  await t.test("concurrent calls share one wake", async () => {
+    behaviour.set("wake-many", startsBrowser("wake-many", { delayMs: 200, confirmAfterMs: 100 }));
+    const a = await client("wake-many", { hostWakeUrl: wakeUrl("wake-many") });
+    const b = await client("wake-many", { hostWakeUrl: wakeUrl("wake-many") });
+    const results = await Promise.all([
+      a.send({ type: "list_tabs", browser: "engine" }),
+      a.send({ type: "list_tabs", browser: "engine" }),
+      b.send({ type: "open_tab", url: "https://a.test/", browser: "engine" }),
+    ]);
+    assert.equal(posts.get("wake-many"), 1);
+    assert.equal(results[0][0].browser, "engine");
+    assert.equal(results[2].browser, "engine");
+  });
+
+  await t.test("a browser that never becomes ready gives one plain error at the limit", async () => {
+    // Answers "running" but no extension ever connects…
+    behaviour.set("wake-never", (res) => json(res, 200, { browser: "running" }));
+    const c = await client("wake-never", { hostWakeUrl: wakeUrl("wake-never"), wakeLimitMs: 400 });
+    const started = Date.now();
+    const err = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" }).catch((e) => e);
+    assert.match(err.message, /host application's browser did not start within/);
+    assert.match(err.message, /retry the call; if it keeps failing, ask the user to check the host application/);
+    assert.equal(err.kind, undefined, "a plain error");
+    assert.ok(Date.now() - started < 3000, "bounded by the limit");
+    assert.equal(posts.get("wake-never"), 1);
+    // …and one that connects but is never confirmed is not ready either.
+    behaviour.set("wake-unconfirmed", startsBrowser("wake-unconfirmed", { confirmAfterMs: null }));
+    const u = await client("wake-unconfirmed", { hostWakeUrl: wakeUrl("wake-unconfirmed"), wakeLimitMs: 400 });
+    await assert.rejects(
+      u.send({ type: "list_tabs", browser: "engine" }),
+      /host application's browser did not start within/,
+    );
+  });
+
+  await t.test("a 503 from the host becomes one plain error carrying its message", async () => {
+    behaviour.set("wake-off", (res) =>
+      json(res, 503, { error: "The headless browser is disabled.", code: "conflict", detail: { reason: "x" } }),
+    );
+    const c = await client("wake-off", { hostWakeUrl: wakeUrl("wake-off") });
+    const err = await c.send({ type: "list_tabs", browser: "engine" }).catch((e) => e);
+    assert.equal(
+      err.message,
+      "the host application cannot start its browser: The headless browser is disabled. Ask the user to check the host application.",
+    );
+    assert.equal(err.kind, undefined);
+    assert.equal(posts.get("wake-off"), 1);
+    behaviour.set("wake-later", (res) =>
+      json(res, 503, { error: "The headless browser is backing off; retry shortly.", code: "retry_later" }, { "Retry-After": "7" }),
+    );
+    const l = await client("wake-later", { hostWakeUrl: wakeUrl("wake-later") });
+    await assert.rejects(
+      l.send({ type: "open_tab", url: "https://a.test/", browser: "engine" }),
+      /cannot start its browser right now: The headless browser is backing off; retry shortly\. Retry in 7s\./,
+    );
+  });
 });

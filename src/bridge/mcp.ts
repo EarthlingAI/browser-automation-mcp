@@ -17,6 +17,8 @@ export interface BridgeOptions {
   ensureDaemonFn: () => Promise<{ port: number; token: string }>;
   /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID); absent = the user's Chrome only. */
   hostBrowserId?: string;
+  /** Host's wake URL (env BROWSER_AUTOMATION_MCP_HOST_WAKE_URL); absent = never woken. */
+  hostWakeUrl?: string;
   replaceDaemonFn?: (
     old: { port: number; token: string },
     requestShutdown: () => Promise<void>,
@@ -27,6 +29,7 @@ export interface BridgeOptions {
 async function buildServer(opts: BridgeOptions): Promise<{ server: McpServer; daemon: DaemonClient }> {
   const daemon = new DaemonClient(opts.endpoint, opts.agentLabel, opts.ensureDaemonFn, {
     hostBrowserId: opts.hostBrowserId,
+    hostWakeUrl: opts.hostWakeUrl,
     replaceDaemonFn: opts.replaceDaemonFn,
     takeOverPreVersionFn: opts.takeOverPreVersionFn,
   });

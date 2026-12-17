@@ -1,0 +1,136 @@
+/**
+ * Waking the host browser on demand (env BROWSER_AUTOMATION_MCP_HOST_WAKE_URL).
+ *
+ * A host application may start its browser only when something needs it. When
+ * a call would land on that browser and it is not connected, the bridge POSTs
+ * to the host's wake URL (no body, no auth header), which answers once the
+ * browser runs, then waits on the daemon's `await_engine` — answered when the
+ * browser's extension has connected AND reported `engine_confirmed` — and only
+ * then lets the original call go ahead. Without the env var none of this runs.
+ *
+ * Where it lives: the wake is the bridge's, the wait is the daemon's. The
+ * bridge holds the URL (it is configured per bridge, beside the host browser
+ * id), so the daemon stays free of host HTTP calls; the daemon is the only
+ * process that sees the extension's confirmation, so the wait is an event
+ * there, not a poll here. Concurrent callers in one bridge process share one
+ * in-flight wake per host browser id; separate bridge processes may each POST
+ * once, which the host's wake route absorbs (it joins a launch in progress).
+ */
+
+import { BridgeRequest, DistributiveOmit } from "../protocol";
+
+/**
+ * How long one call may spend starting the host browser: the wake POST plus
+ * the wait for its extension to connect and confirm. 30 s because a cold
+ * headless launch on a slow machine takes up to ~10 s before the host answers,
+ * the extension then reads its host config, fetches the claimable set and
+ * dials the relay within about a second, and when the browser was already
+ * running but its relay socket had dropped (e.g. the daemon was replaced) the
+ * extension's reconnect backoff is capped at 15 s. 30 s covers the worst of
+ * those with headroom while keeping a host that never comes up from stalling
+ * the agent for long.
+ */
+export const HOST_BROWSER_START_LIMIT_MS = 30_000;
+
+type Req = DistributiveOmit<BridgeRequest, "id">;
+
+/**
+ * Could this call land on the host browser? Cheap pre-filter before asking
+ * the daemon which browsers are connected. Only calls that pick a browser by
+ * choice qualify: a default browser_list_tabs (no browser) lists what is
+ * connected and must never start anything — an idle host browser has no
+ * pages to list. Tab-bound calls never wake: a tab id from before the host
+ * browser stopped no longer exists. browser_fetch/browser_cookies never wake:
+ * the host browser serves only the origins of tabs the agent holds there, and
+ * an idle one holds none.
+ */
+export function mayTargetEngine(req: Req): boolean {
+  if (req.type === "open_tab") return req.browser !== "chrome";
+  if (req.type === "list_tabs") return req.browser === "engine" || req.browser === "auto";
+  return false;
+}
+
+/** With the connection state known: does this call resolve to the host browser? */
+export function targetsEngine(req: Req, chromeConnected: boolean): boolean {
+  if (!mayTargetEngine(req)) return false;
+  const choice = (req as { browser?: string }).browser ?? "auto";
+  if (choice === "engine") return true;
+  // auto: show:true means the host's viewer; otherwise chrome while connected.
+  if (req.type === "open_tab" && req.show) return true;
+  return !chromeConnected;
+}
+
+export interface WakeOptions {
+  hostBrowserId: string;
+  url: string;
+  /** Daemon `await_engine` with the remaining time. */
+  awaitReady: (timeoutMs: number) => Promise<unknown>;
+  /** Tests only; production uses HOST_BROWSER_START_LIMIT_MS. */
+  limitMs?: number;
+}
+
+const inFlight = new Map<string, Promise<void>>();
+
+/** Start the host browser and wait until it can serve; one wake per host browser id at a time. */
+export function wakeHostBrowser(opts: WakeOptions): Promise<void> {
+  const prior = inFlight.get(opts.hostBrowserId);
+  if (prior) return prior;
+  const p = runWake(opts).finally(() => inFlight.delete(opts.hostBrowserId));
+  inFlight.set(opts.hostBrowserId, p);
+  return p;
+}
+
+const CHECK_HOST = "ask the user to check the host application";
+
+async function runWake(opts: WakeOptions): Promise<void> {
+  const limitMs = opts.limitMs ?? HOST_BROWSER_START_LIMIT_MS;
+  const deadline = Date.now() + limitMs;
+  const notStarted = () =>
+    new Error(
+      `the host application's browser did not start within ${Math.round(limitMs / 1000)}s — retry the call; if it keeps failing, ${CHECK_HOST}`,
+    );
+  let res: Response;
+  try {
+    res = await fetch(opts.url, { method: "POST", signal: AbortSignal.timeout(limitMs) });
+  } catch (e: any) {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw notStarted();
+    throw new Error(
+      `could not reach the host application to start its browser (${e?.cause?.code ?? e?.message ?? e}); ${CHECK_HOST}`,
+    );
+  }
+  if (!res.ok) throw await refusal(res);
+  // Drain the body so the connection is released; its content is not needed.
+  await res.text().catch(() => "");
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw notStarted();
+  try {
+    await opts.awaitReady(remaining);
+  } catch (e: any) {
+    if (e?.kind === "engine_wait_timeout") throw notStarted();
+    throw e;
+  }
+}
+
+/** One plain error carrying the host's own message. */
+async function refusal(res: Response): Promise<Error> {
+  let body: { error?: unknown; code?: unknown } = {};
+  try {
+    body = JSON.parse(await res.text());
+  } catch {
+    /* not JSON */
+  }
+  const said = typeof body.error === "string" && body.error ? body.error : `HTTP ${res.status}`;
+  if (res.status === 503) {
+    if (body.code === "retry_later") {
+      const after = Number.parseInt(res.headers.get("retry-after") ?? "", 10);
+      const when = Number.isFinite(after) && after > 0 ? `in ${after}s` : "shortly";
+      return new Error(`the host application cannot start its browser right now: ${said} Retry ${when}.`);
+    }
+    return new Error(`the host application cannot start its browser: ${said} ${capitalize(CHECK_HOST)}.`);
+  }
+  return new Error(`the host application refused to start its browser (${res.status}): ${said}`);
+}
+
+function capitalize(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}

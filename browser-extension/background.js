@@ -153,6 +153,10 @@ function connect() {
       version: chrome.runtime.getManifest().version,
       swStartedAt: SW_STARTED_AT,
     });
+    // Engine role: a (re)connect re-announces a confirmation the daemon
+    // forgot with the previous socket (the guard may confirm before the relay
+    // opens, when this send would have been dropped).
+    if (ENGINE_ROLE && guard.isConfirmed()) send({ type: "engine_confirmed" });
     void emitInitialTabs();
   });
   ws.addEventListener("message", (ev) => void handleMessage(ev.data));
@@ -333,6 +337,9 @@ if (ENGINE_ROLE) {
     status: () => guard.status(),
   };
   guard.onConfirm(async () => {
+    // Tell the daemon this browser can serve: a call that started the host
+    // browser on demand waits for exactly this (await_engine).
+    send({ type: "engine_confirmed" });
     for (const [tabId, state] of pendingIndicators) {
       pendingIndicators.delete(tabId);
       if (guard.tabAllowed(tabId)) await applyIndicatorState(tabId, state);

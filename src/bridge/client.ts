@@ -10,6 +10,10 @@ import {
   TabId,
   TabEnvState,
 } from "../protocol";
+import { mayTargetEngine, targetsEngine, wakeHostBrowser } from "./wake";
+
+/** First daemon protocol with browser_state + await_engine (host browser wake). */
+const WAKE_PROTOCOL_VERSION = 2;
 
 type Resolver = (m: BridgeResponse) => void;
 
@@ -18,6 +22,14 @@ type Endpoint = { port: number; token: string };
 export interface DaemonClientOptions {
   /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — unlocks this bridge's engine browser. */
   hostBrowserId?: string;
+  /**
+   * Host's wake URL (env BROWSER_AUTOMATION_MCP_HOST_WAKE_URL): POSTed to start
+   * the host browser when a call needs it and it is not connected. Absent =
+   * never woken (calls fail "engine browser not connected" as before).
+   */
+  hostWakeUrl?: string;
+  /** Tests only: the wake's time limit (production: wake.ts HOST_BROWSER_START_LIMIT_MS). */
+  wakeLimitMs?: number;
   /**
    * Replace an older versioned daemon: given its endpoint and a function that
    * asks it to shut down, return the new daemon's endpoint (spawn.ts::replaceDaemon).
@@ -231,6 +243,7 @@ export class DaemonClient {
       e.kind = "daemon_outdated";
       throw e;
     }
+    await this.wakeHostBrowserIfNeeded(req);
     try {
       return await this.sendOnce(req);
     } catch (err) {
@@ -250,6 +263,27 @@ export class DaemonClient {
       }
       throw err;
     }
+  }
+
+  /**
+   * Start the host browser first when this call would land on it and it is
+   * not connected (wake.ts). No-op without a wake URL, for calls that cannot
+   * target it, and on a daemon too old to report the host browser's state.
+   */
+  private async wakeHostBrowserIfNeeded(req: DistributiveOmit<BridgeRequest, "id">): Promise<void> {
+    const { hostWakeUrl, hostBrowserId } = this.opts;
+    if (!hostWakeUrl || !hostBrowserId || !mayTargetEngine(req)) return;
+    if ((this.daemonProtocolVersion ?? 0) < WAKE_PROTOCOL_VERSION) return;
+    const state = (await this.sendOnce({ type: "browser_state" })) as
+      | { chrome?: boolean; engine?: boolean }
+      | undefined;
+    if (!state || state.engine || !targetsEngine(req, !!state.chrome)) return;
+    await wakeHostBrowser({
+      hostBrowserId,
+      url: hostWakeUrl,
+      limitMs: this.opts.wakeLimitMs,
+      awaitReady: (timeoutMs) => this.sendOnce({ type: "await_engine", timeoutMs }),
+    });
   }
 
   private isExtensionDisconnect(err: unknown): boolean {

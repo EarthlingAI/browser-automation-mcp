@@ -248,7 +248,21 @@ export type BridgeRequest =
       reason?: string;
     }
   | { id: string; type: "release_tab"; tabId?: TabId }
-  | { id: string; type: "exec"; tabId: TabId; command: ExtCommand };
+  | { id: string; type: "exec"; tabId: TabId; command: ExtCommand }
+  /**
+   * Which browsers are connected now: `{chrome, engine}` (booleans; `engine`
+   * is this session's own host browser, false without a host browser id).
+   * Lets a bridge decide whether a call would land on a host browser that is
+   * not running before it asks the host application to start it.
+   */
+  | { id: string; type: "browser_state" }
+  /**
+   * Answer once this session's host browser is connected AND its extension
+   * has reported `engine_confirmed` (it holds the host's claimable set), or
+   * fail with kind `engine_wait_timeout` after `timeoutMs`. Event-driven in
+   * the daemon: no polling.
+   */
+  | { id: string; type: "await_engine"; timeoutMs: number };
 
 // ─── daemon → bridge ────────────────────────────────────────────────
 
@@ -704,7 +718,14 @@ export type ExtEvent =
    * opener's env ring; the daemon auto-claims the popup for the opener's
    * session so the agent can act on it immediately.
    */
-  | { type: "popup_opened"; openerTabId: TabId; tab: TabInfo };
+  | { type: "popup_opened"; openerTabId: TabId; tab: TabInfo }
+  /**
+   * Engine role only: the guard holds the host's claimable set, so the
+   * extension can serve. Sent when the guard first confirms and again on
+   * every relay connect while confirmed (a reconnect must re-announce it).
+   * The daemon forgets it when that browser's socket closes or is replaced.
+   */
+  | { type: "engine_confirmed" };
 
 export type ExtMessage = ExtResponse | ExtEvent;
 
@@ -719,8 +740,10 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  * bridge depends on; a bridge that finds a LOWER version asks it to shut down
  * and spawns its own. Pre-version daemons answer subscribe with no version.
  *   1 — multi-browser routing (chrome + engine:<hostBrowserId>), shutdown request.
+ *   2 — browser_state + await_engine (relays the extension's engine_confirmed),
+ *       so a bridge can start its host browser on demand and wait for it.
  */
-export const DAEMON_PROTOCOL_VERSION = 1;
+export const DAEMON_PROTOCOL_VERSION = 2;
 
 /** A browser a tab can live in. */
 export type BrowserKind = "chrome" | "engine";

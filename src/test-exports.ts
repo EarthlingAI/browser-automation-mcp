@@ -61,6 +61,8 @@ export {
   hostMatches,
 } from "./daemon/browsers";
 export { DAEMON_PROTOCOL_VERSION, BROWSER_EXTENSION_ORIGIN } from "./protocol";
+export { DaemonClient } from "./bridge/client";
+export { HOST_BROWSER_START_LIMIT_MS, mayTargetEngine, targetsEngine } from "./bridge/wake";
 export { replaceDaemon, ensureDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
 export {
   parseNetstatListeningPid,

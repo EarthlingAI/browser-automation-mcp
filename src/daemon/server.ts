@@ -35,6 +35,7 @@ import {
   BrowserIndex,
   BrowserKey,
   CHROME_KEY,
+  engineKey,
   globalizeEnv,
   globalizeResult,
   globalizeTab,
@@ -157,6 +158,43 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   const isConnected = (key: BrowserKey): boolean =>
     extSockets.get(key)?.readyState === WebSocket.OPEN;
 
+  // Host browsers whose CURRENT socket's extension reported `engine_confirmed`
+  // (it holds the host's claimable set and can serve). Cleared when that
+  // socket closes or is replaced; the extension re-announces on reconnect.
+  const engineConfirmed = new Set<BrowserKey>();
+  const isReady = (key: BrowserKey): boolean =>
+    isConnected(key) && engineConfirmed.has(key);
+  // `await_engine` callers parked until their host browser is ready.
+  const readyWaiters = new Map<BrowserKey, Set<() => void>>();
+  function settleReadyWaiters(key: BrowserKey): void {
+    const waiters = readyWaiters.get(key);
+    if (!waiters) return;
+    readyWaiters.delete(key);
+    for (const done of waiters) done();
+  }
+  /** Resolve once `key` is connected and confirmed; reject after `timeoutMs`. */
+  function awaitReady(key: BrowserKey, timeoutMs: number): Promise<void> {
+    if (isReady(key)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let waiters = readyWaiters.get(key);
+      if (!waiters) readyWaiters.set(key, (waiters = new Set()));
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        waiters!.delete(done);
+        if (!waiters!.size && readyWaiters.get(key) === waiters) readyWaiters.delete(key);
+        const e: any = new Error(
+          `the engine browser did not connect and become ready within ${Math.round(timeoutMs / 1000)}s`,
+        );
+        e.kind = "engine_wait_timeout";
+        reject(e);
+      }, timeoutMs);
+      waiters.add(done);
+    });
+  }
+
   const extPort = resolveExtPort();
   const engineExtPort = resolveEngineExtPort();
   // Fail-fast on bind failure: another daemon already owns the relay port. Track a `wsStarted`
@@ -243,6 +281,8 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     const tag = key === CHROME_KEY ? {} : { browser: key };
     browserIdx.indexOf(key);
     const prior = extSockets.get(key);
+    // A new socket must announce its own confirmation.
+    engineConfirmed.delete(key);
     if (prior) {
       journal("ext_ws_replaced", tag);
       prior.close(4002, "replaced");
@@ -261,6 +301,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       journal("ext_ws_close", { ...tag, code, reason: reason?.toString() || "" });
       if (extSockets.get(key) === ws) {
         extSockets.delete(key);
+        engineConfirmed.delete(key);
         lastExtDisconnect.set(key, { at: Date.now(), cause });
       }
     });
@@ -325,6 +366,12 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         version: ev.version,
         swStartedAt: ev.swStartedAt,
       });
+    } else if (ev.type === "engine_confirmed") {
+      // Only a host browser's extension confirms; chrome has no guard.
+      if (key === CHROME_KEY || engineConfirmed.has(key)) return;
+      engineConfirmed.add(key);
+      journal("engine_confirmed", { browser: key });
+      settleReadyWaiters(key);
     } else if (ev.type === "popup_opened") {
       tabsCache.set(ev.tab.id, ev.tab);
       // Auto-lease the popup to the opener's session: the popup IS the
@@ -603,6 +650,21 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           process.exit(0);
         }, 50);
         return { ok: true, shuttingDown: true };
+      }
+      case "browser_state": {
+        const own = isValidHostBrowserId(client.hostBrowserId)
+          ? engineKey(client.hostBrowserId)
+          : undefined;
+        return { chrome: isConnected(CHROME_KEY), engine: own ? isConnected(own) : false };
+      }
+      case "await_engine": {
+        if (!isValidHostBrowserId(client.hostBrowserId))
+          throw new Error("no engine browser for this session: subscribe with a host browser id first");
+        // The bridge owns the limit; clamp so a bad value can neither spin
+        // nor park a waiter for long.
+        const ms = Math.min(Math.max(Number(req.timeoutMs) || 0, 1), 120_000);
+        await awaitReady(engineKey(client.hostBrowserId), ms);
+        return { ready: true };
       }
       case "list_tabs": {
         // Explicit browser → that browser only. No browser (pre-version

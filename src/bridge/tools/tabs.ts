@@ -80,7 +80,7 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     title: "Open a new tab",
     description:
       "Open a URL in a new tab and auto-claim the lease. Defaults to background (no focus change). Close the tab with browser_close_tab when you are done with it, unless you are leaving it open for the user. Returns the actual loaded url/title, `browser`, a `navigated` flag and a `settledAt` timestamp. " +
-      "The engine browser has no incognito and no windows to choose; its tab cap may refuse a new page. Refusals there: engine_unconfirmed (the host application has not yet confirmed which pages you may use — retry in a moment) and not_agent_page (that page is not yours to use).",
+      "The engine browser has no incognito and no windows to choose; when it is not running the host application may start it first, which can take several seconds; its tab cap may refuse a new page. Refusals there: engine_unconfirmed (the host application has not yet confirmed which pages you may use — retry in a moment) and not_agent_page (that page is not yours to use).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -110,7 +110,7 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
       show: z
         .preprocess(coerceBoolean, z.boolean().default(false))
         .describe(
-          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser left at auto, show:true opens it in the engine browser when you have one and it is connected, else in Chrome.",
+          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser left at auto, show:true opens it in the engine browser when you have one and it is connected or the host application starts it on demand, else in Chrome.",
         ),
     },
     handler: async ({ url, background, windowId, incognito, browser, show }) => {
