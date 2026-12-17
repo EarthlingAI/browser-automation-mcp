@@ -52,6 +52,45 @@ export function validateHostConfig(j) {
 }
 
 /**
+ * Engine-role pop-up reporting. A pop-up from a held tab is reported (env
+ * event on the opener + popup_opened to the daemon, which leases it) only once
+ * it is claimable — at creation if the host already adopted it, else when the
+ * guard's change hook adds it. A tab the host keeps for itself never becomes
+ * claimable and so is never reported.
+ *
+ * @param {object} deps
+ * @param {(tabId:number)=>boolean} deps.isClaimable  guard.tabAllowed
+ * @param {(tabId:number)=>boolean} deps.isHeld       Is the opener leased to this agent?
+ * @param {(openerTabId:number, tabId:number)=>void} deps.report
+ */
+export function createPopupTracker({ isClaimable, isHeld, report }) {
+  const pending = new Map(); // popup tabId → opener tabId
+
+  function settle(tabId) {
+    const opener = pending.get(tabId);
+    if (opener === undefined || !isClaimable(tabId)) return;
+    pending.delete(tabId);
+    if (isHeld(opener)) report(opener, tabId);
+  }
+
+  return {
+    /** A tab was created. True when it is a held tab's pop-up still awaiting adoption. */
+    created(tab) {
+      if (tab?.id == null || tab.openerTabId == null || !isHeld(tab.openerTabId)) return false;
+      pending.set(tab.id, tab.openerTabId);
+      settle(tab.id);
+      return pending.has(tab.id);
+    },
+    /** The guard's change hook: report pop-ups that just became claimable. */
+    changed({ added = [], removed = [] }) {
+      for (const tabId of removed) pending.delete(tabId);
+      for (const tabId of added) settle(tabId);
+    },
+    forget: (tabId) => pending.delete(tabId),
+  };
+}
+
+/**
  * @param {object} deps
  * @param {object|null} deps.role       The role object ({role:"engine"}) or {}/null.
  * @param {object} deps.chromeApi       `chrome` (or a test double): debugger.getTargets is required.

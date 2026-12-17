@@ -37,6 +37,11 @@ export class TabLeaseManager {
     return { ok: true, previous };
   }
 
+  /** Put back a lease taken over by a claim that was then refused. */
+  restore(lease: Lease): void {
+    this.leases.set(lease.tabId, lease);
+  }
+
   release(tabId: TabId, sessionId: string): boolean {
     const lease = this.leases.get(tabId);
     if (!lease || lease.sessionId !== sessionId) return false;

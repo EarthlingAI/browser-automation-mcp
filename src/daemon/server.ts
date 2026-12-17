@@ -688,8 +688,10 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return annotateLease(tab);
       }
       case "close_tab": {
-        assertReachable(client, req.tabId);
-        await sendExt({ kind: "tabs_remove", tabId: req.tabId });
+        // The tab's own browser closes it (with its local id); the global id
+        // alone would otherwise route the close to chrome.
+        const key = assertReachable(client, req.tabId);
+        await sendExt({ kind: "tabs_remove", tabId: req.tabId }, undefined, key);
         leases.dropTab(req.tabId);
         tabsCache.delete(req.tabId);
         return { closed: req.tabId };
@@ -726,10 +728,36 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           e.hint = `tab ${req.tabId} is leased by another session; call browser_switch_tab again with force:true and reason:"…" to revoke`;
           throw e;
         }
-        pushIndicator(req.tabId, {
-          state: "leased",
-          agentLabel: client.agentLabel,
-        });
+        if (tabKey === CHROME_KEY) {
+          pushIndicator(req.tabId, {
+            state: "leased",
+            agentLabel: client.agentLabel,
+          });
+        } else {
+          // Engine browser: its guard decides which pages are this agent's,
+          // so the claim stands only once the extension accepts the lease. A
+          // refusal (not_agent_page, engine_unconfirmed, …) undoes the claim.
+          try {
+            await sendExt(
+              {
+                kind: "indicator_state",
+                state: { tabGroupBrand: TAB_GROUP_BRAND, state: "leased", agentLabel: client.agentLabel },
+              },
+              req.tabId,
+            );
+          } catch (e) {
+            leases.release(req.tabId, client.sessionId);
+            if (r.previous) {
+              leases.restore(r.previous);
+              pushIndicator(req.tabId, { state: "leased", agentLabel: r.previous.agentLabel });
+            } else {
+              // Clears a lease the extension parked while unconfirmed.
+              pushIndicator(req.tabId, { state: "released" });
+              envByTab.delete(req.tabId);
+            }
+            throw e;
+          }
+        }
         return {
           claimed: req.tabId,
           previousActiveTab,

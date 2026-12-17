@@ -185,9 +185,14 @@ export function globalizeResult(
     case "get_focused_tab":
       return mapTabRef(idx, key, result);
     case "bring_to_front":
-      return "previousActiveTab" in result
-        ? { ...result, previousActiveTab: mapTabRef(idx, key, result.previousActiveTab) }
-        : result;
+    case "show_tab": {
+      // Chrome raises (previousActiveTab); the engine browser shows (tabId).
+      const out = { ...result };
+      if ("previousActiveTab" in result)
+        out.previousActiveTab = mapTabRef(idx, key, result.previousActiveTab);
+      if (typeof result.tabId === "number") out.tabId = idx.toGlobal(key, result.tabId);
+      return out;
+    }
     case "tabs_remove":
       return typeof result.closed === "number"
         ? { ...result, closed: idx.toGlobal(key, result.closed) }

@@ -29,6 +29,7 @@
 import ROLE_STATIC from "./engine-role.js";
 import {
   createEngineGuard,
+  createPopupTracker,
   guardError,
   NOT_AGENT_ORIGIN,
 } from "./engine-guard.js";
@@ -343,7 +344,6 @@ if (ENGINE_ROLE) {
     // the daemon as closed, which drops the lease there too.
     for (const tabId of removed) {
       indicatorState.delete(tabId);
-      pendingPopups.delete(tabId);
       // Detach whenever a debugger session exists or is being established —
       // not only for leased tabs: any attach path (command, re-attach, orphan)
       // must end with the page's revocation. An in-flight attach is detached
@@ -359,17 +359,13 @@ if (ENGINE_ROLE) {
       userSeen.delete(tabId);
       send({ type: "tab_closed", tabId });
     }
+    // A pop-up from a held tab that the host adopted a moment later is
+    // reported now (synchronously, before any await, so it is reported once).
+    enginePopups.changed({ added, removed });
     for (const tabId of added) {
       try {
         const t = await chrome.tabs.get(tabId);
         send({ type: "tab_updated", tab: tabInfoOf(t) });
-        // A pop-up from a held tab that the host adopted a moment later.
-        const opener = pendingPopups.get(tabId);
-        if (opener !== undefined) {
-          pendingPopups.delete(tabId);
-          if (isLeasedTab(opener))
-            send({ type: "popup_opened", openerTabId: opener, tab: tabInfoOf(t) });
-        }
       } catch {}
     }
   });
@@ -2686,6 +2682,8 @@ async function applyIndicatorState(tabId, state) {
 }
 
 async function pushIndicatorToPage(tabId, state) {
+  // Engine role: the host application marks agent pages in its own UI.
+  if (ENGINE_ROLE) return;
   if (!(await canInject(tabId))) return;
   try {
     await ensureIndicatorInjected(tabId);
@@ -2703,7 +2701,7 @@ async function pushIndicatorToPage(tabId, state) {
 }
 
 async function ensureIndicatorInjected(tabId) {
-  if (indicatorInjected.has(tabId)) return;
+  if (ENGINE_ROLE || indicatorInjected.has(tabId)) return;
   if (!(await canInject(tabId))) return;
   try {
     await chrome.scripting.executeScript({
@@ -3230,7 +3228,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   stopTabNetLog(tabId);
   userSeen.delete(tabId);
   pendingIndicators.delete(tabId);
-  pendingPopups.delete(tabId);
+  enginePopups.forget(tabId);
   guard.forgetTab(tabId);
   consoleBuffers.delete(tabId);
   networkBuffers.delete(tabId);
@@ -3349,26 +3347,38 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 // Engine role: a new tab is reported only once the host has made it
 // claimable (the guard's change hook announces it). A popup from a held tab
-// is reported on the opener and auto-leased only if the host lets this agent
-// have it — now, or when it arrives in the claimable set a moment later
-// (`pendingPopups`, resolved in the change hook). There is no window focus to
-// restore in the engine browser.
-const pendingPopups = new Map(); // popup tabId → opener tabId
+// is reported on the opener and auto-leased only when the host lets this
+// agent have it — at creation, or when it arrives in the claimable set a
+// moment later. A tab that never becomes claimable (one the host keeps for
+// itself) is never reported. There is no window focus to restore here.
+const enginePopups = createPopupTracker({
+  isClaimable: (tabId) => guard.tabAllowed(tabId),
+  isHeld: isLeasedTab,
+  report: (openerTabId, tabId) => void reportEnginePopup(openerTabId, tabId),
+});
 
-async function engineTabCreated(tab) {
-  if (tab.openerTabId == null || !isLeasedTab(tab.openerTabId)) return;
-  pendingPopups.set(tab.id, tab.openerTabId);
-  await guard.refresh();
-  const mine = guard.tabAllowed(tab.id) && pendingPopups.get(tab.id) === tab.openerTabId;
-  if (mine) pendingPopups.delete(tab.id);
-  pushEnvEvent(tab.openerTabId, {
+async function reportEnginePopup(openerTabId, tabId) {
+  let t;
+  try {
+    t = await chrome.tabs.get(tabId);
+  } catch {
+    return; // closed before it could be reported
+  }
+  const up = Boolean(ws && ws.readyState === WebSocket.OPEN);
+  pushEnvEvent(openerTabId, {
     kind: "popup",
-    tabId: tab.id,
-    url: tab.url || tab.pendingUrl || "",
+    tabId,
+    url: t.url || t.pendingUrl || "",
     restoredFocus: false,
-    leased: mine && Boolean(ws && ws.readyState === WebSocket.OPEN),
+    // The daemon leases it to the opener's session off popup_opened.
+    leased: up,
   });
-  if (mine) send({ type: "popup_opened", openerTabId: tab.openerTabId, tab: tabInfoOf(tab) });
+  send({ type: "popup_opened", openerTabId, tab: tabInfoOf(t) });
+}
+
+function engineTabCreated(tab) {
+  // Not adopted yet: ask the host once; the change hook reports it when it is.
+  if (enginePopups.created(tab)) void guard.refresh();
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {

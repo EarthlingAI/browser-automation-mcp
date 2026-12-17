@@ -240,3 +240,55 @@ test("validateHostConfig requires every host.json field", () => {
   }
   assert.throws(() => G.validateHostConfig({ ...HOST, token: "t", showPath: "/show" }), /target_id/);
 });
+
+// Pop-ups in the engine role are reported only once claimable. The tracker is
+// driven by the guard's own change hook, as in the worker.
+function popupEnv({ targets, claimable, held = [1] }) {
+  const env = makeEnv({ targets, claimable });
+  const reports = [];
+  const popups = G.createPopupTracker({
+    isClaimable: (id) => env.guard.tabAllowed(id),
+    isHeld: (id) => held.includes(id),
+    report: (opener, tabId) => reports.push({ opener, tabId, claimable: env.guard.tabAllowed(tabId) }),
+  });
+  env.guard.onChange((d) => popups.changed(d));
+  return { ...env, popups, reports };
+}
+
+test("popup: a tab the host keeps for itself is never reported, even with a held opener", async () => {
+  const targets = [[1, "A"]];
+  const env = popupEnv({ targets, claimable: ["A"] });
+  await env.guard.start();
+  targets.push([9, "WATCH"]);
+  assert.equal(env.popups.created({ id: 9, openerTabId: 1 }), true, "awaits adoption");
+  await env.guard.refresh(); // host answers: WATCH is not claimable
+  await env.guard.update({ targets: ["A"], owner_input: {} });
+  assert.deepEqual(env.reports, []);
+  // Its close is forgotten without a report.
+  env.popups.forget(9);
+  await env.guard.update({ targets: ["A", "WATCH"], owner_input: {} });
+  assert.deepEqual(env.reports, [], "a forgotten tab is not reported later");
+  // A tab opened by a page the agent does not hold is not tracked at all.
+  assert.equal(env.popups.created({ id: 10, openerTabId: 2 }), false);
+});
+
+test("popup: one adopted after creation is reported once, when it becomes claimable", async () => {
+  const targets = [[1, "A"]];
+  const env = popupEnv({ targets, claimable: ["A"] });
+  await env.guard.start();
+  targets.push([5, "POP"]);
+  assert.equal(env.popups.created({ id: 5, openerTabId: 1 }), true);
+  assert.deepEqual(env.reports, [], "not reported before the host adopts it");
+  await env.guard.update({ targets: ["A", "POP"], owner_input: {} });
+  assert.deepEqual(env.reports, [{ opener: 1, tabId: 5, claimable: true }]);
+  await env.guard.update({ targets: ["A"], owner_input: {} });
+  await env.guard.update({ targets: ["A", "POP"], owner_input: {} });
+  assert.equal(env.reports.length, 1, "reported once");
+});
+
+test("popup: one already claimable at creation is reported at once", async () => {
+  const env = popupEnv({ targets: [[1, "A"], [6, "POP"]], claimable: ["A", "POP"] });
+  await env.guard.start();
+  assert.equal(env.popups.created({ id: 6, openerTabId: 1 }), false);
+  assert.deepEqual(env.reports, [{ opener: 1, tabId: 6, claimable: true }]);
+});

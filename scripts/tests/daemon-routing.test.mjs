@@ -102,6 +102,9 @@ test("results and popup env events are translated into the global namespace", ()
   const listed = globalizeResult(idx, "chrome", "tabs_query", [{ id: 9, url: "", title: "", windowId: 1, active: true }]);
   assert.deepEqual(listed.map((t) => [t.id, t.browser]), [[9, "chrome"]]);
   assert.deepEqual(globalizeResult(idx, "engine:titan", "tabs_remove", { closed: 3 }), { closed: off + 3 });
+  // activate_tab level "show" on an engine page answers with the global id.
+  assert.deepEqual(globalizeResult(idx, "engine:titan", "show_tab", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
+  assert.deepEqual(globalizeResult(idx, "engine:titan", "bring_to_front", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
   const env = globalizeEnv(idx, "engine:titan", {
     events: [{ kind: "popup", tabId: 5, url: "", restoredFocus: false, leased: true }, { kind: "dialog" }],
   });
@@ -187,18 +190,27 @@ async function startDaemon() {
   };
 }
 
-/** Fake extension: answers tabs_query with its own tabs; records every request. */
-function fakeExtension(port, query, tabs) {
+/**
+ * Fake extension: answers tabs_query with its own tabs; records every request.
+ * `claimable` (local ids) makes it refuse a lease on any other tab, like an
+ * engine-role guard.
+ */
+function fakeExtension(port, query, tabs, { claimable } = {}) {
   const url = `ws://127.0.0.1:${port}/${query ? `?browser=${query}` : ""}`;
   const ws = new WebSocket(url, { origin: BROWSER_EXTENSION_ORIGIN });
   const requests = [];
   ws.on("message", (raw) => {
     const req = JSON.parse(String(raw));
     requests.push(req);
+    if (claimable && req.command.kind === "indicator_state" && req.command.state.state === "leased" && !claimable.includes(req.tabId)) {
+      ws.send(JSON.stringify({ id: req.id, ok: false, error: `Tab ${req.tabId} is not one of your pages`, code: "not_agent_page" }));
+      return;
+    }
     let result = { ok: true };
     if (req.command.kind === "tabs_query") result = tabs;
     else if (req.command.kind === "get_focused_tab") result = null;
     else if (req.command.kind === "evaluate") result = { tabSeen: req.tabId };
+    else if (req.command.kind === "tabs_remove") result = { closed: req.command.tabId };
     ws.send(JSON.stringify({ id: req.id, ok: true, result }));
   });
   const opened = new Promise((resolve, reject) => {
@@ -252,7 +264,7 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   t.after(() => d.stop());
 
   const chrome = fakeExtension(d.relay, "", [tab(11), tab(12)]);
-  const titan = fakeExtension(d.engineRelay, "engine:titan", [tab(11, "https://shared.test/a")]);
+  const titan = fakeExtension(d.engineRelay, "engine:titan", [tab(11, "https://shared.test/a"), tab(12)], { claimable: [11] });
   const terra = fakeExtension(d.engineRelay, "engine:terra", [tab(21)]);
   await Promise.all([chrome.opened, titan.opened, terra.opened]);
 
@@ -271,14 +283,14 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   const byBrowser = merged.result.map((x) => [x.browser, x.id]);
   const engineIds = merged.result.filter((x) => x.browser === "engine").map((x) => x.id);
   assert.deepEqual(byBrowser.filter(([b]) => b === "chrome"), [["chrome", 11], ["chrome", 12]]);
-  assert.equal(engineIds.length, 1);
+  assert.equal(engineIds.length, 2);
   const titanTab = engineIds[0];
   assert.ok(titanTab > TAB_ID_STRIDE);
   assert.equal(titanTab % TAB_ID_STRIDE, 11, "same local id as a chrome tab, distinct global id");
 
   // Explicit browser filter.
   const onlyEngine = await titanBridge.call({ type: "list_tabs", browser: "engine" });
-  assert.deepEqual(onlyEngine.result.map((x) => x.id), [titanTab]);
+  assert.deepEqual(onlyEngine.result.map((x) => x.id), engineIds);
 
   // Claim + exec route to titan's socket with the LOCAL id.
   assert.equal((await titanBridge.call({ type: "switch_tab", tabId: titanTab })).ok, true);
@@ -303,6 +315,19 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   await titanBridge.call({ type: "cookies", filter: { url: "https://elsewhere.test/" } });
   assert.ok(chrome.requests.some((r) => r.command.kind === "cookies"));
 
+  // An engine page the guard refuses (not claimable, or no such tab) is never
+  // claimed: the claim itself fails with not_agent_page and holds no lease.
+  const off = titanTab - 11;
+  for (const refusedTab of [off + 12, off + 999]) {
+    const r = await titanBridge.call({ type: "switch_tab", tabId: refusedTab });
+    assert.equal(r.ok, false);
+    assert.equal(r.kind, "not_agent_page");
+    const after = await titanBridge.call({ type: "exec", tabId: refusedTab, command: { kind: "evaluate", expression: "1" } });
+    assert.equal(after.error, "lease_required", "the refused claim left no lease");
+  }
+  const listedAfter = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+  assert.equal(listedAfter.result.find((x) => x.id === off + 12).leasedBy, undefined);
+
   // Terra's engine tab is out of titan's reach: refused before any hop.
   const terraTab = new BrowserIndex().toGlobal("engine:terra", 21);
   const denied = await titanBridge.call({ type: "switch_tab", tabId: terraTab });
@@ -310,6 +335,14 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   assert.equal(denied.kind, "not_agent_page");
   assert.equal((await titanBridge.call({ type: "exec", tabId: terraTab, command: { kind: "evaluate", expression: "1" } })).kind, "not_agent_page");
   assert.equal(terra.requests.filter((r) => r.command.kind !== "tabs_query").length, 0);
+
+  // Closing an engine page goes to its own browser with the local id, never to
+  // chrome (which has a tab 11 of its own).
+  const closed = await titanBridge.call({ type: "close_tab", tabId: titanTab });
+  assert.equal(closed.ok, true);
+  assert.deepEqual(closed.result, { closed: titanTab });
+  assert.ok(titan.requests.some((r) => r.command.kind === "tabs_remove" && r.command.tabId === 11));
+  assert.ok(!chrome.requests.some((r) => r.command.kind === "tabs_remove"));
 
   // A pre-version bridge (no version, no agent id) sees exactly chrome.
   const oldBridge = await fakeBridge(d.endpoint);
