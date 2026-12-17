@@ -37,6 +37,7 @@ import {
   CHROME_KEY,
   engineKey,
   globalizeEnv,
+  globalizeRefusal,
   globalizeResult,
   globalizeTab,
   hostMatches,
@@ -158,10 +159,18 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   const isConnected = (key: BrowserKey): boolean =>
     extSockets.get(key)?.readyState === WebSocket.OPEN;
 
-  // Host browsers whose CURRENT socket's extension reported `engine_confirmed`
-  // (it holds the host's claimable set and can serve). Cleared when that
-  // socket closes or is replaced; the extension re-announces on reconnect.
+  // Host browsers whose CURRENT socket's extension is confirmed (its guard
+  // holds the host's claimable set and can serve) — STATE, set from the
+  // `hello` flag or the `engine_confirmed` event, whichever arrives first.
+  // Cleared when that socket closes or is replaced; the extension states it
+  // again on reconnect.
   const engineConfirmed = new Set<BrowserKey>();
+  function markConfirmed(key: BrowserKey, via: "hello" | "event"): void {
+    if (key === CHROME_KEY || engineConfirmed.has(key)) return;
+    engineConfirmed.add(key);
+    journal("engine_confirmed", { browser: key, via });
+    settleReadyWaiters(key);
+  }
   const isReady = (key: BrowserKey): boolean =>
     isConnected(key) && engineConfirmed.has(key);
   // `await_engine` callers parked until their host browser is ready.
@@ -294,7 +303,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       journal("ext_ws_error", { ...tag, error: err.message });
     });
     ws.on("message", (raw) => {
-      handleExtMessage(key, String(raw));
+      handleExtMessage(key, ws, String(raw));
     });
     ws.on("close", (code, reason) => {
       const cause = `ws close ${code}${reason?.length ? ` (${reason.toString()})` : ""}`;
@@ -322,11 +331,43 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     }
   }
 
-  function handleExtMessage(key: BrowserKey, text: string): void {
+  // Extension messages the daemon does not recognise are journalled, not
+  // silently dropped. Counted per browser + type; journalled on the 1st, 10th,
+  // 100th, … so a chatty mismatch cannot flood the journal. Bounded map.
+  const KNOWN_EXT_EVENTS = new Set([
+    "hello",
+    "ping",
+    "tab_closed",
+    "tab_created",
+    "tab_updated",
+    "popup_opened",
+    "engine_confirmed",
+  ]);
+  const unknownExtCounts = new Map<string, number>();
+  function journalUnknown(key: BrowserKey, type: string, sample: string): void {
+    let slot = `${key}|${type}`;
+    if (!unknownExtCounts.has(slot) && unknownExtCounts.size >= 64) slot = `${key}|(other)`;
+    const n = (unknownExtCounts.get(slot) ?? 0) + 1;
+    unknownExtCounts.set(slot, n);
+    if (!/^10*$/.test(String(n))) return;
+    journal("ext_unknown_message", {
+      ...(key === CHROME_KEY ? {} : { browser: key }),
+      type,
+      count: n,
+      sample: sample.slice(0, 200),
+    });
+  }
+
+  function handleExtMessage(key: BrowserKey, ws: WebSocket, text: string): void {
     let msg: ExtMessage;
     try {
       msg = JSON.parse(text);
     } catch {
+      journalUnknown(key, "(unparseable)", text);
+      return;
+    }
+    if (!msg || typeof msg !== "object") {
+      journalUnknown(key, "(not an object)", text);
       return;
     }
     if ("id" in msg && typeof (msg as ExtResponse).id === "string") {
@@ -338,10 +379,16 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       }
       return;
     }
-    handleExtEvent(key, msg as ExtEvent);
+    const type = (msg as { type?: unknown }).type;
+    if (typeof type !== "string" || !KNOWN_EXT_EVENTS.has(type)) {
+      journalUnknown(key, typeof type === "string" ? type.slice(0, 64) : "(no type)", text);
+      return;
+    }
+    handleExtEvent(key, msg as ExtEvent, extSockets.get(key) === ws);
   }
 
-  function handleExtEvent(key: BrowserKey, raw: ExtEvent): void {
+  /** `current`: the message came on this browser's current socket (not a replaced one). */
+  function handleExtEvent(key: BrowserKey, raw: ExtEvent, current: boolean): void {
     // Translate the browser's own tab ids into the global namespace first.
     const g = (id: TabId) => browserIdx.toGlobal(key, id);
     let ev: ExtEvent = raw;
@@ -361,17 +408,22 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       leases.dropTab(ev.tabId);
       envByTab.delete(ev.tabId);
     } else if (ev.type === "hello") {
+      const realm = (ev as { realm?: unknown }).realm;
       journal("ext_hello", {
         ...(key === CHROME_KEY ? {} : { browser: key }),
         version: ev.version,
         swStartedAt: ev.swStartedAt,
+        ...(typeof ev.engineConfirmed === "boolean" ? { engineConfirmed: ev.engineConfirmed } : {}),
+        ...(typeof realm === "string" ? { realm: realm.slice(0, 64) } : {}),
       });
+      // The extension states its confirmation in the hello itself; an older
+      // extension omits the flag and announces with the event below.
+      if (current && ev.engineConfirmed === true) markConfirmed(key, "hello");
     } else if (ev.type === "engine_confirmed") {
-      // Only a host browser's extension confirms; chrome has no guard.
-      if (key === CHROME_KEY || engineConfirmed.has(key)) return;
-      engineConfirmed.add(key);
-      journal("engine_confirmed", { browser: key });
-      settleReadyWaiters(key);
+      // Only a host browser's extension confirms (chrome has no guard), and
+      // only for the socket it is on: a replaced socket's late message must
+      // not mark the new one.
+      if (current) markConfirmed(key, "event");
     } else if (ev.type === "popup_opened") {
       tabsCache.set(ev.tab.id, ev.tab);
       // Auto-lease the popup to the opener's session: the popup IS the
@@ -433,8 +485,13 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         localTabId = loc.localId;
       }
       let wire = command;
-      if (command.kind === "tabs_remove")
-        wire = { ...command, tabId: browserIdx.fromGlobal(command.tabId).localId };
+      // The local id this request names (the target tab, or the tab to close):
+      // a refusal that quotes it is translated back to the agent's global id.
+      let namedLocalId = localTabId;
+      if (command.kind === "tabs_remove") {
+        namedLocalId = browserIdx.fromGlobal(command.tabId).localId;
+        wire = { ...command, tabId: namedLocalId };
+      }
       const sock = extSockets.get(key);
       if (!sock || sock.readyState !== WebSocket.OPEN) {
         // Fold in the last-known disconnect cause + age — "SW closed 4s ago"
@@ -465,7 +522,13 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           envByTab.set(tabId, globalizeEnv(browserIdx, key, m.env));
         if (m.ok) resolve(globalizeResult(browserIdx, key, command.kind, m.result));
         else {
-          const err: any = new Error(m.error);
+          // A guard refusal names the browser's own tab id; the agent only
+          // ever sees global ids.
+          const text =
+            m.code === "not_agent_page"
+              ? globalizeRefusal(browserIdx, key, m.error, namedLocalId)
+              : m.error;
+          const err: any = new Error(text);
           // Refusal codes from an engine-role extension's guard (e.g.
           // not_agent_page, engine_unconfirmed) ride out as the error kind.
           if (m.code) err.kind = m.code;
@@ -655,7 +718,11 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         const own = isValidHostBrowserId(client.hostBrowserId)
           ? engineKey(client.hostBrowserId)
           : undefined;
-        return { chrome: isConnected(CHROME_KEY), engine: own ? isConnected(own) : false };
+        return {
+          chrome: isConnected(CHROME_KEY),
+          engine: own ? isConnected(own) : false,
+          engineReady: own ? isReady(own) : false,
+        };
       }
       case "await_engine": {
         if (!isValidHostBrowserId(client.hostBrowserId))

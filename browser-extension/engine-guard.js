@@ -90,6 +90,71 @@ export function createPopupTracker({ isClaimable, isHeld, report }) {
   };
 }
 
+const READY_STATE_NAMES = ["connecting", "open", "closing", "closed"];
+
+/**
+ * Relay-socket diagnostics for the worker, read by the host over CDP through
+ * `__browserAutomationHost.status().relay`. Bounded (counters plus the last
+ * few records). Built to tell apart, after the fact:
+ *   - a send dropped because the socket was not OPEN — per message type (a
+ *     command reply counts as "response"), with the socket's state and its
+ *     sequence number (`socketSeq`, one per connect attempt);
+ *   - a second module evaluation — `realm` is unique per evaluation of the
+ *     worker script (it also rides in `hello`, so the daemon journals it);
+ *   - which socket was current when something was reported (`popups` ring:
+ *     the guard's own explanation of why the tab was allowed, plus the
+ *     socket state and sequence at report time).
+ */
+export function createRelayDiagnostics({ max = 5, now = () => Date.now(), realm = null } = {}) {
+  const droppedByType = {};
+  const lastDropped = [];
+  const popups = [];
+  const counts = { connects: 0, opens: 0, closes: 0, sent: 0, confirmAnnounced: 0 };
+  const stateName = (rs) => (rs == null ? "none" : (READY_STATE_NAMES[rs] ?? String(rs)));
+  const ring = (arr, entry) => {
+    arr.push(entry);
+    if (arr.length > max) arr.shift();
+  };
+  return {
+    /** A new socket is being dialled; returns its sequence number. */
+    connecting() {
+      return ++counts.connects;
+    },
+    sent() {
+      counts.sent++;
+    },
+    /** A send found the socket not OPEN (`readyState` undefined = no socket). */
+    dropped(msg, readyState, socketSeq) {
+      const type = typeof msg?.type === "string" ? msg.type.slice(0, 40) : msg?.id ? "response" : "unknown";
+      droppedByType[type] = (droppedByType[type] ?? 0) + 1;
+      ring(lastDropped, { type, readyState: stateName(readyState), socketSeq: socketSeq ?? null, at: now() });
+    },
+    opened() {
+      counts.opens++;
+    },
+    closed() {
+      counts.closes++;
+    },
+    confirmAnnounced() {
+      counts.confirmAnnounced++;
+    },
+    /** A pop-up was reported: `why` is the guard's explainTab(tabId). */
+    popupReported({ openerTabId, tabId, why, readyState, socketSeq }) {
+      ring(popups, { at: now(), openerTabId, tabId, why, readyState: stateName(readyState), socketSeq: socketSeq ?? null });
+    },
+    /** `readyState`/`socketSeq`: the live socket's (undefined = no socket). */
+    status: (readyState, socketSeq) => ({
+      realm,
+      socket: stateName(readyState),
+      socketSeq: socketSeq ?? null,
+      ...counts,
+      sendsDropped: { ...droppedByType },
+      lastDropped: lastDropped.map((d) => ({ ...d })),
+      popups: popups.map((p) => ({ ...p })),
+    }),
+  };
+}
+
 /**
  * @param {object} deps
  * @param {object|null} deps.role       The role object ({role:"engine"}) or {}/null.
@@ -119,8 +184,31 @@ export function createEngineGuard({
   let retryTimer = null;
   let fetchAttempts = 0;
   let confirmedAt = null;
+  // The confirm hooks run once per worker life, after the first apply that
+  // gets past its remap attempt — whichever apply that is. Deliberately NOT
+  // derived from `state`: `state` flips before the remap await, so keying
+  // the hooks off it let a remap that threw (or a concurrent apply that saw
+  // the flipped state) skip them for good while isConfirmed() was already
+  // true — the daemon then never heard `engine_confirmed`.
+  let confirmHooksRan = false;
   const changeHooks = [];
   const confirmHooks = [];
+
+  // Diagnostics, read by the host over CDP through status(): small and
+  // bounded (counters plus the last few errors).
+  const RECENT_MAX = 5;
+  const diag = {
+    applies: { fetch: 0, push: 0 },
+    applyFailures: 0,
+    remapFailures: 0,
+    confirmHookRuns: 0,
+    hookFailures: 0,
+    recentErrors: [], // [{at, where, error}], newest last
+  };
+  function noteError(where, e) {
+    diag.recentErrors.push({ at: Date.now(), where, error: String(e?.message ?? e).slice(0, 300) });
+    if (diag.recentErrors.length > RECENT_MAX) diag.recentErrors.shift();
+  }
 
   function unconfirmedError(what) {
     return guardError(
@@ -167,8 +255,39 @@ export function createEngineGuard({
     return r;
   }
 
+  /**
+   * A tab is allowed only while its mapped target is in the CURRENT set.
+   * `allowedTabs` alone lags: apply() replaces `claimable` before its remap
+   * await, so during that await (or after a failed remap) a revoked page
+   * would still read as allowed.
+   */
+  function isAllowed(tabId) {
+    return allowedTabs.has(tabId) && claimable.has(tabToTarget.get(tabId));
+  }
+
+  /** Why a tab is or is not allowed — for diagnostics (status rings), never a decision. */
+  function explainTab(tabId) {
+    const targetId = tabToTarget.get(tabId);
+    return {
+      tabId,
+      active,
+      state,
+      targetId: targetId ?? null,
+      targetClaimable: targetId != null && claimable.has(targetId),
+      inAllowedTabs: allowedTabs.has(tabId),
+      allowed: !active || (state === "confirmed" && isAllowed(tabId)),
+    };
+  }
+
   async function remap() {
-    const targets = await chromeApi.debugger.getTargets();
+    let targets;
+    try {
+      targets = await chromeApi.debugger.getTargets();
+    } catch (e) {
+      diag.remapFailures++;
+      noteError("remap", e);
+      throw e;
+    }
     const nextTabToTarget = new Map();
     for (const t of targets ?? []) {
       if (t.type === "page" && t.tabId != null) nextTabToTarget.set(t.tabId, t.id);
@@ -185,6 +304,17 @@ export function createEngineGuard({
   }
 
   async function apply(payload, source) {
+    diag.applies[source] = (diag.applies[source] ?? 0) + 1;
+    try {
+      return await applyInner(payload, source);
+    } catch (e) {
+      diag.applyFailures++;
+      noteError(`apply:${source}`, e);
+      throw e;
+    }
+  }
+
+  async function applyInner(payload, source) {
     const targets = Array.isArray(payload?.targets) ? payload.targets : [];
     claimable = new Set(targets.filter((t) => typeof t === "string"));
     const oi = payload?.owner_input && typeof payload.owner_input === "object" ? payload.owner_input : {};
@@ -193,21 +323,34 @@ export function createEngineGuard({
       if (Number.isFinite(seq)) nextOwner.set(tid, seq);
     }
     ownerInput = nextOwner;
-    const wasConfirmed = state === "confirmed";
     state = "confirmed";
     reason = "";
     if (confirmedAt == null) confirmedAt = Date.now();
-    const diff = await remap();
-    if (!wasConfirmed) for (const fn of confirmHooks) await safe(fn, source);
+    // The set is known whatever the tab mapping does: a failed remap leaves
+    // the old mapping (assertTab re-maps on a miss) and never holds back the
+    // confirm hooks.
+    let diff = { added: [], removed: [] };
+    try {
+      diff = await remap();
+    } catch {
+      /* counted in remap() */
+    }
+    if (!confirmHooksRan) {
+      confirmHooksRan = true;
+      diag.confirmHookRuns++;
+      for (const fn of confirmHooks) await safe(fn, source, "hook:confirm");
+    }
     if (diff.added.length || diff.removed.length)
-      for (const fn of changeHooks) await safe(fn, diff);
+      for (const fn of changeHooks) await safe(fn, diff, "hook:change");
     return { state, size: claimable.size, ...diff };
   }
 
-  async function safe(fn, arg) {
+  async function safe(fn, arg, where) {
     try {
       await fn(arg);
     } catch (e) {
+      diag.hookFailures++;
+      noteError(where, e);
       console.error("[engine-guard] hook failed:", e?.message ?? e);
     }
   }
@@ -240,11 +383,11 @@ export function createEngineGuard({
   async function assertTab(tabId, what) {
     if (!active) return;
     assertConfirmed(what);
-    if (tabId != null && allowedTabs.has(tabId)) return;
+    if (tabId != null && isAllowed(tabId)) return;
     // A page the host just opened may not be mapped yet: re-read targets once.
     if (tabId != null) {
       await remap();
-      if (allowedTabs.has(tabId)) return;
+      if (isAllowed(tabId)) return;
     }
     throw notAgentPageError(tabId);
   }
@@ -301,7 +444,7 @@ export function createEngineGuard({
       }
       await remap();
       for (const [tabId, tid] of tabToTarget) {
-        if (tid === targetId && allowedTabs.has(tabId)) return tabId;
+        if (tid === targetId && isAllowed(tabId)) return tabId;
       }
       if (Date.now() > deadline)
         throw new Error(
@@ -323,8 +466,9 @@ export function createEngineGuard({
     assertConfirmed,
     assertTab,
     isConfirmed: () => !active || state === "confirmed",
-    tabAllowed: (tabId) => !active || (state === "confirmed" && allowedTabs.has(tabId)),
-    allowedTabIds: () => [...allowedTabs],
+    tabAllowed: (tabId) => !active || (state === "confirmed" && isAllowed(tabId)),
+    allowedTabIds: () => [...allowedTabs].filter(isAllowed),
+    explainTab,
     targetOf: (tabId) => tabToTarget.get(tabId),
     ownerSeq: (tabId) => ownerInput.get(tabToTarget.get(tabId)) ?? 0,
     forgetTab: (tabId) => {
@@ -340,9 +484,20 @@ export function createEngineGuard({
       state,
       reason,
       claimable: claimable.size,
+      // Bounded: the first few claimable targets and each allowed tab's target.
+      claimableTargets: [...claimable].slice(0, 20),
       allowedTabs: [...allowedTabs],
+      allowedTargets: Object.fromEntries([...allowedTabs].slice(0, 20).map((t) => [t, tabToTarget.get(t) ?? null])),
       fetchAttempts,
       confirmedAt,
+      diagnostics: {
+        applies: { ...diag.applies },
+        applyFailures: diag.applyFailures,
+        remapFailures: diag.remapFailures,
+        confirmHookRuns: diag.confirmHookRuns,
+        hookFailures: diag.hookFailures,
+        recentErrors: diag.recentErrors.map((e) => ({ ...e })),
+      },
     }),
   };
 }

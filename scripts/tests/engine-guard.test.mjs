@@ -292,3 +292,126 @@ test("popup: one already claimable at creation is reported at once", async () =>
   assert.equal(env.popups.created({ id: 6, openerTabId: 1 }), false);
   assert.deepEqual(env.reports, [{ opener: 1, tabId: 6, claimable: true }]);
 });
+
+// ─── confirmation robustness + diagnostics ──────────────────────────
+
+test("a remap that throws on the first apply still runs the confirm hooks, once, and is counted", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"] });
+  const real = env.chromeApi.debugger.getTargets;
+  let fail = true;
+  env.chromeApi.debugger.getTargets = async () => {
+    if (fail) throw new Error("targets not ready");
+    return real();
+  };
+  let confirms = 0;
+  env.guard.onConfirm(() => confirms++);
+  await env.guard.start();
+  assert.equal(env.guard.isConfirmed(), true);
+  assert.equal(confirms, 1, "the daemon still hears the confirmation");
+  const d = env.guard.status().diagnostics;
+  assert.equal(d.remapFailures, 1);
+  assert.equal(d.applyFailures, 0, "the set was applied; only the tab mapping failed");
+  assert.equal(d.confirmHookRuns, 1);
+  assert.deepEqual(d.recentErrors.map((e) => [e.where, e.error]), [["remap", "targets not ready"]]);
+  // The tab mapping recovers on demand; the hooks do not run again.
+  fail = false;
+  await env.guard.assertTab(1, "click");
+  await env.guard.update({ targets: ["A"], owner_input: {} });
+  assert.equal(confirms, 1);
+});
+
+test("concurrent applies: the first to finish its remap runs the confirm hooks, even if another never finishes", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"] });
+  const real = env.chromeApi.debugger.getTargets;
+  let calls = 0;
+  env.chromeApi.debugger.getTargets = () => (++calls === 1 ? new Promise(() => {}) : real());
+  let confirms = 0;
+  env.guard.onConfirm(() => confirms++);
+  void env.guard.start(); // its remap hangs
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env.guard.isConfirmed(), true);
+  await env.guard.update({ targets: ["A"], owner_input: {} }); // host push
+  assert.equal(confirms, 1);
+  assert.equal(env.guard.tabAllowed(1), true);
+  assert.deepEqual(env.guard.status().diagnostics.applies, { fetch: 1, push: 1 });
+});
+
+test("a revoked page is refused at once, even while the new set's remap is in flight", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A", "B"] });
+  await env.guard.start();
+  assert.equal(env.guard.tabAllowed(2), true);
+  env.chromeApi.debugger.getTargets = () => new Promise(() => {});
+  void env.guard.update({ targets: ["A"], owner_input: {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env.guard.tabAllowed(2), false);
+  assert.equal(env.guard.tabAllowed(1), true);
+  assert.deepEqual(env.guard.explainTab(2), {
+    tabId: 2,
+    active: true,
+    state: "confirmed",
+    targetId: "B",
+    targetClaimable: false,
+    inAllowedTabs: true,
+    allowed: false,
+  });
+});
+
+test("hook failures and apply failures are counted with their source", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"] });
+  env.guard.onConfirm(() => {
+    throw new Error("hook boom");
+  });
+  await env.guard.start();
+  const d = env.guard.status().diagnostics;
+  assert.equal(d.hookFailures, 1);
+  assert.equal(d.confirmHookRuns, 1);
+  assert.deepEqual(d.recentErrors.at(-1).where, "hook:confirm");
+  // recentErrors is bounded.
+  env.chromeApi.debugger.getTargets = async () => {
+    throw new Error("x");
+  };
+  for (let i = 0; i < 10; i++) await env.guard.update({ targets: ["A"], owner_input: {} });
+  const after = env.guard.status().diagnostics;
+  assert.equal(after.remapFailures, 10);
+  assert.equal(after.recentErrors.length, 5);
+  assert.deepEqual(after.applies, { fetch: 1, push: 10 });
+  assert.ok(JSON.stringify(env.guard.status()).length < 4096, "small enough for the host's status read");
+});
+
+test("relay diagnostics count dropped sends by type, keep the last few, and record pop-up reports", () => {
+  let t = 1000;
+  const r = G.createRelayDiagnostics({ realm: "realm-1", now: () => t++ });
+  assert.equal(r.connecting(), 1);
+  r.dropped({ type: "engine_confirmed" }, 0, 1);
+  r.dropped({ id: "abc", ok: true }, 3, 1);
+  r.dropped({ type: "popup_opened" }, undefined, undefined);
+  r.opened();
+  r.sent();
+  r.confirmAnnounced();
+  for (let i = 0; i < 6; i++) r.dropped({ type: "tab_updated" }, 2, 1);
+  r.popupReported({
+    openerTabId: 1,
+    tabId: 9,
+    why: { tabId: 9, allowed: true, targetId: "A" },
+    readyState: 1,
+    socketSeq: 1,
+  });
+  const s = r.status(1, 1);
+  assert.equal(s.realm, "realm-1");
+  assert.equal(s.socket, "open");
+  assert.equal(s.socketSeq, 1);
+  assert.deepEqual(
+    { connects: s.connects, opens: s.opens, closes: s.closes, sent: s.sent, confirmAnnounced: s.confirmAnnounced },
+    { connects: 1, opens: 1, closes: 0, sent: 1, confirmAnnounced: 1 },
+  );
+  assert.deepEqual(s.sendsDropped, { engine_confirmed: 1, response: 1, popup_opened: 1, tab_updated: 6 });
+  assert.equal(s.lastDropped.length, 5, "bounded");
+  assert.deepEqual(s.lastDropped.at(-1), { type: "tab_updated", readyState: "closing", socketSeq: 1, at: 1008 });
+  assert.equal(r.status(undefined, undefined).socket, "none");
+  assert.deepEqual(s.popups, [
+    { at: 1009, openerTabId: 1, tabId: 9, why: { tabId: 9, allowed: true, targetId: "A" }, readyState: "open", socketSeq: 1 },
+  ]);
+  const first = G.createRelayDiagnostics();
+  first.dropped({ type: "engine_confirmed" }, 0, 1);
+  assert.equal(first.status().lastDropped[0].readyState, "connecting");
+});

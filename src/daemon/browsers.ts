@@ -202,6 +202,23 @@ export function globalizeResult(
   }
 }
 
+/**
+ * Translate the tab id a browser's refusal message names (its own, local id)
+ * to the global id the agent uses. Only whole-number matches of that local id
+ * are replaced; chrome (index 0) is unchanged.
+ */
+export function globalizeRefusal(
+  idx: BrowserIndex,
+  key: BrowserKey,
+  message: string,
+  localId: TabId | undefined,
+): string {
+  if (localId === undefined || !Number.isInteger(localId)) return message;
+  const globalId = idx.toGlobal(key, localId);
+  if (globalId === localId) return message;
+  return message.replace(new RegExp(`(?<![0-9])${localId}(?![0-9])`, "g"), String(globalId));
+}
+
 /** Translate env popup events' tab ids (the popup's own id) to global. */
 export function globalizeEnv<E extends { events?: any[] } | undefined>(
   idx: BrowserIndex,

@@ -266,21 +266,28 @@ export class DaemonClient {
   }
 
   /**
-   * Start the host browser first when this call would land on it and it is
-   * not connected (wake.ts). No-op without a wake URL, for calls that cannot
-   * target it, and on a daemon too old to report the host browser's state.
+   * Before a call that would land on the host browser (wake.ts): go straight
+   * on when the daemon says it is ready (connected AND confirmed); when it
+   * is connected but unconfirmed, only wait (`await_engine`, no wake POST);
+   * when it is not connected, wake it and wait. One limit, no retry loop.
+   * A daemon without `engineReady` (protocol 2) keeps the older rule: go on
+   * whenever it is connected. No-op without a wake URL, for calls that
+   * cannot target it, and on a daemon too old to report browser state.
    */
   private async wakeHostBrowserIfNeeded(req: DistributiveOmit<BridgeRequest, "id">): Promise<void> {
     const { hostWakeUrl, hostBrowserId } = this.opts;
     if (!hostWakeUrl || !hostBrowserId || !mayTargetEngine(req)) return;
     if ((this.daemonProtocolVersion ?? 0) < WAKE_PROTOCOL_VERSION) return;
     const state = (await this.sendOnce({ type: "browser_state" })) as
-      | { chrome?: boolean; engine?: boolean }
+      | { chrome?: boolean; engine?: boolean; engineReady?: boolean }
       | undefined;
-    if (!state || state.engine || !targetsEngine(req, !!state.chrome)) return;
+    if (!state || !targetsEngine(req, !!state.chrome)) return;
+    const ready = typeof state.engineReady === "boolean" ? state.engineReady : !!state.engine;
+    if (ready) return;
     await wakeHostBrowser({
       hostBrowserId,
       url: hostWakeUrl,
+      alreadyRunning: !!state.engine,
       limitMs: this.opts.wakeLimitMs,
       awaitReady: (timeoutMs) => this.sendOnce({ type: "await_engine", timeoutMs }),
     });

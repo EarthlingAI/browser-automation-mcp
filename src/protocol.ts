@@ -250,10 +250,12 @@ export type BridgeRequest =
   | { id: string; type: "release_tab"; tabId?: TabId }
   | { id: string; type: "exec"; tabId: TabId; command: ExtCommand }
   /**
-   * Which browsers are connected now: `{chrome, engine}` (booleans; `engine`
-   * is this session's own host browser, false without a host browser id).
-   * Lets a bridge decide whether a call would land on a host browser that is
-   * not running before it asks the host application to start it.
+   * Which browsers are connected now: `{chrome, engine, engineReady}`
+   * (booleans; `engine` is this session's own host browser, false without a
+   * host browser id; `engineReady` — protocol 3+, absent before — is `engine`
+   * AND its extension has confirmed). Lets a bridge decide whether a call
+   * would land on a host browser that is not running (wake it) or not yet
+   * confirmed (wait for it) before going ahead.
    */
   | { id: string; type: "browser_state" }
   /**
@@ -705,8 +707,12 @@ export type ExtEvent =
    * Liveness handshake sent by the extension on every WS open. `swStartedAt`
    * is when the MV3 service-worker instance woke — the daemon's dropout
    * journal uses it to tell an SW restart from a plain socket blip.
+   * `engineConfirmed` (engine role only; absent from older extensions): the
+   * guard's confirmation as state at connect time — true means the daemon
+   * treats this socket as confirmed at once, exactly as if `engine_confirmed`
+   * followed. A daemon that predates the field ignores it.
    */
-  | { type: "hello"; version: string; swStartedAt?: number }
+  | { type: "hello"; version: string; swStartedAt?: number; engineConfirmed?: boolean }
   /** SW keepalive heartbeat (alarm-driven); the daemon ignores it. */
   | { type: "ping"; ts: number }
   | { type: "tab_closed"; tabId: TabId }
@@ -722,8 +728,11 @@ export type ExtEvent =
   /**
    * Engine role only: the guard holds the host's claimable set, so the
    * extension can serve. Sent when the guard first confirms and again on
-   * every relay connect while confirmed (a reconnect must re-announce it).
-   * The daemon forgets it when that browser's socket closes or is replaced.
+   * every relay connect while confirmed (a reconnect must re-announce it),
+   * beside the `hello` flag that carries the same state. The daemon holds it
+   * per browser for the current socket and forgets it when that socket
+   * closes or is replaced. Any other event type is journalled
+   * (`ext_unknown_message`), never acted on.
    */
   | { type: "engine_confirmed" };
 
@@ -742,8 +751,15 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *   1 — multi-browser routing (chrome + engine:<hostBrowserId>), shutdown request.
  *   2 — browser_state + await_engine (relays the extension's engine_confirmed),
  *       so a bridge can start its host browser on demand and wait for it.
+ *   3 — engine confirmation held as state (from the extension's `hello` flag
+ *       or `engine_confirmed`, current socket only); browser_state adds
+ *       `engineReady` (connected AND confirmed), so a bridge goes straight on
+ *       only when ready and only waits (no wake) while connected but
+ *       unconfirmed; unknown extension messages journalled; not_agent_page
+ *       refusals name the global tab id. Wire-additive: a v3 daemon serves
+ *       older bridges and extensions unchanged.
  */
-export const DAEMON_PROTOCOL_VERSION = 2;
+export const DAEMON_PROTOCOL_VERSION = 3;
 
 /** A browser a tab can live in. */
 export type BrowserKind = "chrome" | "engine";

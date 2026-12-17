@@ -63,6 +63,11 @@ export function targetsEngine(req: Req, chromeConnected: boolean): boolean {
 export interface WakeOptions {
   hostBrowserId: string;
   url: string;
+  /**
+   * The browser is already running (connected) but not yet confirmed: skip
+   * the wake POST and only wait, within the same single limit.
+   */
+  alreadyRunning?: boolean;
   /** Daemon `await_engine` with the remaining time. */
   awaitReady: (timeoutMs: number) => Promise<unknown>;
   /** Tests only; production uses HOST_BROWSER_START_LIMIT_MS. */
@@ -71,7 +76,11 @@ export interface WakeOptions {
 
 const inFlight = new Map<string, Promise<void>>();
 
-/** Start the host browser and wait until it can serve; one wake per host browser id at a time. */
+/**
+ * Start the host browser (unless `alreadyRunning`) and wait until it can
+ * serve; one wake-or-wait per host browser id at a time — a caller arriving
+ * meanwhile joins it.
+ */
 export function wakeHostBrowser(opts: WakeOptions): Promise<void> {
   const prior = inFlight.get(opts.hostBrowserId);
   if (prior) return prior;
@@ -89,18 +98,20 @@ async function runWake(opts: WakeOptions): Promise<void> {
     new Error(
       `the host application's browser did not start within ${Math.round(limitMs / 1000)}s — retry the call; if it keeps failing, ${CHECK_HOST}`,
     );
-  let res: Response;
-  try {
-    res = await fetch(opts.url, { method: "POST", signal: AbortSignal.timeout(limitMs) });
-  } catch (e: any) {
-    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw notStarted();
-    throw new Error(
-      `could not reach the host application to start its browser (${e?.cause?.code ?? e?.message ?? e}); ${CHECK_HOST}`,
-    );
+  if (!opts.alreadyRunning) {
+    let res: Response;
+    try {
+      res = await fetch(opts.url, { method: "POST", signal: AbortSignal.timeout(limitMs) });
+    } catch (e: any) {
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") throw notStarted();
+      throw new Error(
+        `could not reach the host application to start its browser (${e?.cause?.code ?? e?.message ?? e}); ${CHECK_HOST}`,
+      );
+    }
+    if (!res.ok) throw await refusal(res);
+    // Drain the body so the connection is released; its content is not needed.
+    await res.text().catch(() => "");
   }
-  if (!res.ok) throw await refusal(res);
-  // Drain the body so the connection is released; its content is not needed.
-  await res.text().catch(() => "");
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw notStarted();
   try {

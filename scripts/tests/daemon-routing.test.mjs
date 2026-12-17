@@ -25,6 +25,7 @@ import {
   resolveChoice,
   globalizeResult,
   globalizeEnv,
+  globalizeRefusal,
   hostMatches,
   parseNetstatListeningPid,
   parseLsofPid,
@@ -111,6 +112,13 @@ test("results and popup env events are translated into the global namespace", ()
   });
   assert.equal(env.events[0].tabId, off + 5);
   assert.deepEqual(env.events[1], { kind: "dialog" });
+  // A refusal naming the browser's own tab id is translated; other numbers are not.
+  assert.equal(
+    globalizeRefusal(idx, "engine:titan", "Tab 5 is not one of your pages (15, 50, 5)", 5),
+    `Tab ${off + 5} is not one of your pages (15, 50, ${off + 5})`,
+  );
+  assert.equal(globalizeRefusal(idx, "chrome", "Tab 5 is not yours", 5), "Tab 5 is not yours");
+  assert.equal(globalizeRefusal(idx, "engine:titan", "Tab (none) is not yours", undefined), "Tab (none) is not yours");
   assert.equal(hostMatches("app.example.com", ".example.com"), true);
   assert.equal(hostMatches("example.com", "example.com"), true);
   assert.equal(hostMatches("badexample.com", "example.com"), false);
@@ -333,6 +341,8 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
     const r = await titanBridge.call({ type: "switch_tab", tabId: refusedTab });
     assert.equal(r.ok, false);
     assert.equal(r.kind, "not_agent_page");
+    // The refusal names the global id the agent uses, never the browser's own.
+    assert.equal(r.error, `Tab ${refusedTab} is not one of your pages`);
     const after = await titanBridge.call({ type: "exec", tabId: refusedTab, command: { kind: "evaluate", expression: "1" } });
     assert.equal(after.error, "lease_required", "the refused claim left no lease");
   }
@@ -751,6 +761,32 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     );
   });
 
+  await t.test("connected but unconfirmed: the call waits for confirmation without a wake POST", async () => {
+    const log = [];
+    // Already running (connected), confirms a moment later.
+    const ext = fakeExtension(d.engineRelay, "engine:wake-pending", [tab(41)], { confirmAfterMs: 300, log });
+    extensions.push(ext);
+    await ext.opened;
+    behaviour.set("wake-pending", (res) => json(res, 500, { error: "must not be called" }));
+    const c = await client("wake-pending", { hostWakeUrl: wakeUrl("wake-pending") });
+    const opened = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" });
+    assert.equal(opened.browser, "engine");
+    assert.equal(posts.get("wake-pending"), undefined, "no wake POST for a running browser");
+    assert.ok(log.indexOf("engine_confirmed") < log.indexOf("tabs_create"), "the call waited for confirmation");
+    // One that never confirms fails at the same single limit, still without a POST.
+    const stuck = fakeExtension(d.engineRelay, "engine:wake-stuck", [tab(42)]);
+    extensions.push(stuck);
+    await stuck.opened;
+    const u = await client("wake-stuck", { hostWakeUrl: wakeUrl("wake-stuck"), wakeLimitMs: 400 });
+    const started = Date.now();
+    await assert.rejects(
+      u.send({ type: "list_tabs", browser: "engine" }),
+      /host application's browser did not start within/,
+    );
+    assert.ok(Date.now() - started < 3000, "bounded by the limit");
+    assert.equal(posts.get("wake-stuck"), undefined);
+  });
+
   await t.test("a 503 from the host becomes one plain error carrying its message", async () => {
     behaviour.set("wake-off", (res) =>
       json(res, 503, { error: "The headless browser is disabled.", code: "conflict", detail: { reason: "x" } }),
@@ -772,4 +808,139 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
       /cannot start its browser right now: The headless browser is backing off; retry shortly\. Retry in 7s\./,
     );
   });
+});
+
+// ─── engine confirmation as state; unknown extension messages ───────
+
+test("live daemon: engine confirmation is state — from hello, for the current socket, answered at once", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const journal = () => readFileSync(join(d.dir, "liveness.jsonl"), "utf8");
+  /** A raw engine extension that sends exactly what it is told. */
+  const rawExt = async (id) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${d.engineRelay}/?browser=engine:${id}`, { origin: BROWSER_EXTENSION_ORIGIN });
+    await new Promise((r, j) => (ws.once("open", r), ws.once("error", j)));
+    t.after(() => ws.close());
+    return { ws, send: (m) => ws.send(typeof m === "string" ? m : JSON.stringify(m)) };
+  };
+  const bridge = async (id) => {
+    const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: id });
+    t.after(() => b.close());
+    return b;
+  };
+
+  await t.test("a hello carrying engineConfirmed:true makes the browser ready with no separate event", async () => {
+    const ext = await rawExt("st-hello");
+    ext.send({ type: "hello", version: "x", swStartedAt: 1, engineConfirmed: true, realm: "r1" });
+    const b = await bridge("st-hello");
+    const started = Date.now();
+    const r = await b.call({ type: "await_engine", timeoutMs: 5000 });
+    assert.deepEqual(r.result, { ready: true });
+    assert.ok(Date.now() - started < 1000, "answered from state, not a wait");
+    assert.match(journal(), /"event":"ext_hello","browser":"engine:st-hello"[^\n]*"engineConfirmed":true[^\n]*"realm":"r1"/);
+    assert.match(journal(), /"event":"engine_confirmed","browser":"engine:st-hello","via":"hello"/);
+  });
+
+  await t.test("engineConfirmed:false is not ready; the later event releases a parked waiter", async () => {
+    const ext = await rawExt("st-later");
+    ext.send({ type: "hello", version: "x", engineConfirmed: false });
+    const b = await bridge("st-later");
+    const short = await b.call({ type: "await_engine", timeoutMs: 300 });
+    assert.equal(short.ok, false);
+    assert.equal(short.kind, "engine_wait_timeout");
+    const waiting = b.call({ type: "await_engine", timeoutMs: 5000 });
+    setTimeout(() => ext.send({ type: "engine_confirmed" }), 150);
+    assert.deepEqual((await waiting).result, { ready: true });
+  });
+
+  await t.test("a waiter arriving after confirmation resolves at once (an old extension: event only)", async () => {
+    const ext = await rawExt("st-after");
+    ext.send({ type: "hello", version: "x" });
+    ext.send({ type: "engine_confirmed" });
+    await waitFor(() => /"event":"engine_confirmed","browser":"engine:st-after","via":"event"/.test(journal()), 5000, "confirmation journalled");
+    const b = await bridge("st-after");
+    const started = Date.now();
+    assert.deepEqual((await b.call({ type: "await_engine", timeoutMs: 5000 })).result, { ready: true });
+    assert.ok(Date.now() - started < 1000);
+    // Repeats are idempotent: journalled once.
+    ext.send({ type: "engine_confirmed" });
+    ext.send({ type: "hello", version: "x", engineConfirmed: true });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(journal().match(/"event":"engine_confirmed","browser":"engine:st-after"/g).length, 1);
+  });
+
+  await t.test("a replaced socket's late confirmation does not mark the new socket", async () => {
+    const old = await rawExt("st-repl");
+    const fresh = await rawExt("st-repl"); // replaces `old`
+    fresh.send({ type: "hello", version: "x", engineConfirmed: false });
+    // The daemon closes the replaced socket; anything it still says is ignored.
+    try {
+      old.send({ type: "engine_confirmed" });
+    } catch {}
+    const b = await bridge("st-repl");
+    const r = await b.call({ type: "await_engine", timeoutMs: 300 });
+    assert.equal(r.kind, "engine_wait_timeout");
+    // Closing the current socket forgets confirmation for the next one.
+    fresh.send({ type: "engine_confirmed" });
+    assert.deepEqual((await b.call({ type: "await_engine", timeoutMs: 2000 })).result, { ready: true });
+    fresh.ws.close();
+    await waitFor(async () => !(await b.call({ type: "browser_state" })).result.engine, 5000, "socket gone");
+    const next = await rawExt("st-repl");
+    next.send({ type: "hello", version: "x" });
+    assert.equal((await b.call({ type: "await_engine", timeoutMs: 300 })).kind, "engine_wait_timeout");
+  });
+
+  await t.test("unknown extension messages are journalled, rate-limited, never acted on", async () => {
+    const ext = await rawExt("st-unknown");
+    for (let i = 0; i < 12; i++) ext.send({ type: "engine_ready_v9", n: i });
+    ext.send("not json");
+    ext.send({ no: "type" });
+    await waitFor(() => /"type":"\(no type\)"/.test(journal()), 5000, "unknown messages journalled");
+    const lines = journal().split("\n").filter((l) => l.includes('"event":"ext_unknown_message"'));
+    const typed = lines.filter((l) => l.includes('"type":"engine_ready_v9"'));
+    assert.deepEqual(typed.map((l) => JSON.parse(l).count), [1, 10], "1st and 10th only");
+    assert.match(typed[0], /"browser":"engine:st-unknown"/);
+    assert.match(typed[0], /"sample":"\{\\"type\\":\\"engine_ready_v9\\"/);
+    assert.ok(lines.some((l) => l.includes('"type":"(unparseable)"')));
+    const b = await bridge("st-unknown");
+    assert.equal((await b.call({ type: "await_engine", timeoutMs: 200 })).kind, "engine_wait_timeout");
+  });
+});
+
+test("bridge on an older daemon without engineReady keeps the connected-means-go rule", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  // A protocol-2 daemon stand-in: browser_state has no engineReady.
+  const seen = [];
+  const server = createServer((sock) => {
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const req = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        seen.push(req.type);
+        let result = { ok: true };
+        if (req.type === "subscribe") result = { ok: true, protocolVersion: 2, pid: 1 };
+        else if (req.type === "browser_state") result = { chrome: true, engine: true };
+        else if (req.type === "open_tab") result = { ...tab(5), browser: "engine" };
+        sock.write(JSON.stringify({ id: req.id, ok: true, result }) + "\n");
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  let posts = 0;
+  const host = createHttpServer((req, res) => (posts++, res.writeHead(500).end()));
+  await new Promise((r) => host.listen(0, "127.0.0.1", r));
+  const endpoint = { port: server.address().port, token: "t" };
+  const c = new DaemonClient(endpoint, "agent", async () => endpoint, {
+    hostBrowserId: "old-daemon",
+    hostWakeUrl: `http://127.0.0.1:${host.address().port}/wake`,
+  });
+  t.after(() => (c.close(), server.close(), host.close()));
+  await c.connect();
+  const opened = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" });
+  assert.equal(opened.browser, "engine");
+  assert.deepEqual(seen, ["subscribe", "browser_state", "open_tab"], "no await_engine on an older daemon");
+  assert.equal(posts, 0);
 });

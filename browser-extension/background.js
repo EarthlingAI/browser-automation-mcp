@@ -30,6 +30,7 @@ import ROLE_STATIC from "./engine-role.js";
 import {
   createEngineGuard,
   createPopupTracker,
+  createRelayDiagnostics,
   guardError,
   NOT_AGENT_ORIGIN,
 } from "./engine-guard.js";
@@ -58,9 +59,17 @@ function daemonUrl() {
 // daemon's liveness journal can tell an MV3 SW restart from a plain WS blip.
 const SW_STARTED_AT = Date.now();
 
+// Unique per evaluation of this script: tells a second worker instance (or
+// module evaluation) apart in the host's status reads and the daemon journal.
+const REALM_ID = `${SW_STARTED_AT.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 let ws = null;
+let wsSeq = 0; // sequence number of the socket in `ws`
 let connectTimer = null;
 let backoffMs = 500;
+// Dropped sends, socket opens/closes, confirmation announcements, pop-up
+// reports (bounded) — read by the host through __browserAutomationHost.status().
+const relayDiag = createRelayDiagnostics({ realm: REALM_ID });
 
 const consoleBuffers = new Map(); // tabId → string[]
 const networkBuffers = new Map(); // tabId → request entries
@@ -137,30 +146,42 @@ try {
 }
 
 function connect() {
+  // Each listener acts only for its own socket: a stale socket's late event
+  // must never touch (or null out) the current one.
+  let sock;
   try {
-    ws = new WebSocket(daemonUrl());
+    sock = new WebSocket(daemonUrl());
   } catch (e) {
     scheduleReconnect();
     return;
   }
-  ws.addEventListener("open", () => {
+  ws = sock;
+  wsSeq = relayDiag.connecting();
+  sock.addEventListener("open", () => {
+    if (ws !== sock) return;
     backoffMs = 500;
+    relayDiag.opened();
     // Liveness handshake for the daemon's dropout journal: version + when
     // this service-worker instance started, so a reconnect after an MV3 SW
-    // kill is distinguishable from a plain WS blip.
+    // kill is distinguishable from a plain WS blip. Engine role: it also
+    // carries the guard's confirmation as STATE, so the daemon knows it from
+    // the first message on this socket without relying on a separate edge.
     send({
       type: "hello",
       version: chrome.runtime.getManifest().version,
       swStartedAt: SW_STARTED_AT,
+      ...(ENGINE_ROLE ? { engineConfirmed: guard.isConfirmed(), realm: REALM_ID } : {}),
     });
     // Engine role: a (re)connect re-announces a confirmation the daemon
-    // forgot with the previous socket (the guard may confirm before the relay
-    // opens, when this send would have been dropped).
-    if (ENGINE_ROLE && guard.isConfirmed()) send({ type: "engine_confirmed" });
+    // forgot with the previous socket, as an event too — a daemon that
+    // predates the hello flag reads only this.
+    if (ENGINE_ROLE && guard.isConfirmed()) announceConfirmed();
     void emitInitialTabs();
   });
-  ws.addEventListener("message", (ev) => void handleMessage(ev.data));
-  ws.addEventListener("close", () => {
+  sock.addEventListener("message", (ev) => void handleMessage(ev.data));
+  sock.addEventListener("close", () => {
+    relayDiag.closed();
+    if (ws !== sock) return;
     ws = null;
     // Daemon gone (or replaced): the lease table in `indicatorState` can no
     // longer receive `released` edges, so every held attachment is a potential
@@ -170,9 +191,9 @@ function connect() {
     for (const tabId of attached) armOrphanDetach(tabId);
     scheduleReconnect();
   });
-  ws.addEventListener("error", () => {
+  sock.addEventListener("error", () => {
     try {
-      ws?.close();
+      sock.close();
     } catch {}
   });
 }
@@ -188,7 +209,18 @@ function scheduleReconnect(delay) {
 }
 
 function send(msg) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+    relayDiag.sent();
+    return true;
+  }
+  relayDiag.dropped(msg, ws?.readyState, ws ? wsSeq : undefined);
+  return false;
+}
+
+/** Engine role: tell the daemon this browser can serve (await_engine waits for it). */
+function announceConfirmed() {
+  if (send({ type: "engine_confirmed" })) relayDiag.confirmAnnounced();
 }
 
 // ─── per-tab environment state ──────────────────────────────────────
@@ -334,15 +366,25 @@ if (ENGINE_ROLE) {
   globalThis.__browserAutomationHost = {
     update: (payload) => guard.update(payload),
     refresh: () => guard.refresh(),
-    status: () => guard.status(),
+    // Guard state + its diagnostics, plus the relay socket's (dropped sends,
+    // opens/closes, confirmation announcements).
+    status: () => ({ ...guard.status(), relay: relayDiag.status(ws?.readyState, ws ? wsSeq : undefined) }),
   };
   guard.onConfirm(async () => {
     // Tell the daemon this browser can serve: a call that started the host
-    // browser on demand waits for exactly this (await_engine).
-    send({ type: "engine_confirmed" });
+    // browser on demand waits for exactly this (await_engine). If the relay
+    // is not open yet, its open handler announces it (hello + this event).
+    announceConfirmed();
     for (const [tabId, state] of pendingIndicators) {
       pendingIndicators.delete(tabId);
-      if (guard.tabAllowed(tabId)) await applyIndicatorState(tabId, state);
+      // assertTab re-maps on a miss, so a lease parked before the tab
+      // mapping was known is still replayed.
+      try {
+        await guard.assertTab(tabId, "lease");
+      } catch {
+        continue;
+      }
+      await applyIndicatorState(tabId, state);
     }
   });
   guard.onChange(async ({ added, removed }) => {
@@ -3372,6 +3414,13 @@ async function reportEnginePopup(openerTabId, tabId) {
     return; // closed before it could be reported
   }
   const up = Boolean(ws && ws.readyState === WebSocket.OPEN);
+  relayDiag.popupReported({
+    openerTabId,
+    tabId,
+    why: guard.explainTab(tabId),
+    readyState: ws?.readyState,
+    socketSeq: ws ? wsSeq : undefined,
+  });
   pushEnvEvent(openerTabId, {
     kind: "popup",
     tabId,

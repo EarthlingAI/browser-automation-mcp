@@ -58,6 +58,7 @@ export {
   resolveChoice,
   globalizeResult,
   globalizeEnv,
+  globalizeRefusal,
   hostMatches,
 } from "./daemon/browsers";
 export { DAEMON_PROTOCOL_VERSION, BROWSER_EXTENSION_ORIGIN } from "./protocol";
