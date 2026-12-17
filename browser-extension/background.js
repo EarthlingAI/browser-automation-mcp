@@ -36,6 +36,11 @@ import {
 } from "./engine-guard.js";
 
 const ENGINE_ROLE = ROLE_STATIC?.role === "engine";
+// The host's build marker for its copy, if it wrote one: compiled into the
+// running code (unlike chrome.runtime.getManifest(), which reads the manifest
+// on disk even while the worker runs an older cached script), so a host can
+// tell whether the worker runs the copy it just wrote.
+const ROLE_BUILD = ENGINE_ROLE && typeof ROLE_STATIC.build === "string" ? ROLE_STATIC.build : null;
 const role = ENGINE_ROLE ? { role: "engine" } : {};
 const guard = createEngineGuard({
   role,
@@ -364,11 +369,18 @@ async function engineGate(req) {
 
 if (ENGINE_ROLE) {
   globalThis.__browserAutomationHost = {
+    build: ROLE_BUILD,
     update: (payload) => guard.update(payload),
     refresh: () => guard.refresh(),
-    // Guard state + its diagnostics, plus the relay socket's (dropped sends,
-    // opens/closes, confirmation announcements).
-    status: () => ({ ...guard.status(), relay: relayDiag.status(ws?.readyState, ws ? wsSeq : undefined) }),
+    // Guard state + its diagnostics, the build this code carries and the
+    // manifest version, plus the relay socket's (dropped sends, opens/closes,
+    // confirmation announcements).
+    status: () => ({
+      ...guard.status(),
+      build: ROLE_BUILD,
+      manifestVersion: chrome.runtime.getManifest().version,
+      relay: relayDiag.status(ws?.readyState, ws ? wsSeq : undefined),
+    }),
   };
   guard.onConfirm(async () => {
     // Tell the daemon this browser can serve: a call that started the host
