@@ -47,25 +47,25 @@ const ENTRY = join(here, "../../dist/index.js");
 test("chrome keeps its own tab ids; engine browsers are offset and round-trip", () => {
   const idx = new BrowserIndex();
   assert.equal(idx.toGlobal("chrome", 794859228), 794859228);
-  const g = idx.toGlobal("engine:titan", 1026411584);
+  const g = idx.toGlobal("engine:agent-a", 1026411584);
   assert.ok(g >= TAB_ID_STRIDE && Number.isSafeInteger(g));
-  assert.deepEqual(idx.fromGlobal(g), { key: "engine:titan", localId: 1026411584 });
+  assert.deepEqual(idx.fromGlobal(g), { key: "engine:agent-a", localId: 1026411584 });
   assert.deepEqual(idx.fromGlobal(794859228), { key: "chrome", localId: 794859228 });
   // Distinct agents never share an index; an unknown index has no browser.
-  const other = idx.toGlobal("engine:terra", 5);
+  const other = idx.toGlobal("engine:agent-b", 5);
   assert.notEqual(Math.floor(other / TAB_ID_STRIDE), Math.floor(g / TAB_ID_STRIDE));
   assert.equal(idx.fromGlobal(7999 * TAB_ID_STRIDE + 1).key, undefined);
   // Index is a pure function of the agent id, so a fresh daemon agrees.
-  assert.equal(new BrowserIndex().toGlobal("engine:titan", 1026411584), g);
+  assert.equal(new BrowserIndex().toGlobal("engine:agent-a", 1026411584), g);
 });
 
 test("relay query parsing keeps chrome and engine browsers apart", () => {
   assert.deepEqual(parseBrowserParam("/", "chrome"), { ok: true, key: "chrome" });
   assert.deepEqual(parseBrowserParam("/?browser=chrome", "chrome"), { ok: true, key: "chrome" });
-  assert.equal(parseBrowserParam("/?browser=engine:titan", "chrome").ok, false);
-  assert.deepEqual(parseBrowserParam("/?browser=engine:titan", "engine"), {
+  assert.equal(parseBrowserParam("/?browser=engine:agent-a", "chrome").ok, false);
+  assert.deepEqual(parseBrowserParam("/?browser=engine:agent-a", "engine"), {
     ok: true,
-    key: "engine:titan",
+    key: "engine:agent-a",
   });
   assert.equal(parseBrowserParam("/", "engine").ok, false);
   assert.equal(parseBrowserParam("/?browser=chrome", "engine").ok, false);
@@ -74,25 +74,25 @@ test("relay query parsing keeps chrome and engine browsers apart", () => {
 
 test("reachability and the auto rule", () => {
   assert.deepEqual(reachableKeys(undefined), ["chrome"]);
-  assert.deepEqual(reachableKeys("titan"), ["chrome", "engine:titan"]);
+  assert.deepEqual(reachableKeys("agent-a"), ["chrome", "engine:agent-a"]);
   const up = (keys) => (k) => keys.includes(k);
-  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome"])), { ok: true, key: "chrome" });
-  assert.deepEqual(resolveChoice("auto", "titan", up([])), { ok: true, key: "engine:titan" });
+  assert.deepEqual(resolveChoice("auto", "agent-a", up(["chrome"])), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("auto", "agent-a", up([])), { ok: true, key: "engine:agent-a" });
   assert.deepEqual(resolveChoice(undefined, undefined, up([])), { ok: true, key: "chrome" });
-  assert.deepEqual(resolveChoice("engine", "titan", up(["chrome"])), { ok: true, key: "engine:titan" });
+  assert.deepEqual(resolveChoice("engine", "agent-a", up(["chrome"])), { ok: true, key: "engine:agent-a" });
   assert.equal(resolveChoice("engine", undefined, up([])).ok, false);
   // open_tab show:true at auto prefers the engine browser when it is connected.
   const show = { preferEngine: true };
-  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome", "engine:titan"]), show), { ok: true, key: "engine:titan" });
-  assert.deepEqual(resolveChoice("auto", "titan", up(["chrome"]), show), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("auto", "agent-a", up(["chrome", "engine:agent-a"]), show), { ok: true, key: "engine:agent-a" });
+  assert.deepEqual(resolveChoice("auto", "agent-a", up(["chrome"]), show), { ok: true, key: "chrome" });
   assert.deepEqual(resolveChoice("auto", undefined, up(["chrome"]), show), { ok: true, key: "chrome" });
-  assert.deepEqual(resolveChoice("chrome", "titan", up(["chrome", "engine:titan"]), show), { ok: true, key: "chrome" });
+  assert.deepEqual(resolveChoice("chrome", "agent-a", up(["chrome", "engine:agent-a"]), show), { ok: true, key: "chrome" });
 });
 
 test("results and popup env events are translated into the global namespace", () => {
   const idx = new BrowserIndex();
-  const off = idx.toGlobal("engine:titan", 0);
-  const created = globalizeResult(idx, "engine:titan", "tabs_create", {
+  const off = idx.toGlobal("engine:agent-a", 0);
+  const created = globalizeResult(idx, "engine:agent-a", "tabs_create", {
     id: 3,
     url: "u",
     title: "t",
@@ -105,22 +105,22 @@ test("results and popup env events are translated into the global namespace", ()
   assert.equal(created.previousActiveTab.id, off + 4);
   const listed = globalizeResult(idx, "chrome", "tabs_query", [{ id: 9, url: "", title: "", windowId: 1, active: true }]);
   assert.deepEqual(listed.map((t) => [t.id, t.browser]), [[9, "chrome"]]);
-  assert.deepEqual(globalizeResult(idx, "engine:titan", "tabs_remove", { closed: 3 }), { closed: off + 3 });
+  assert.deepEqual(globalizeResult(idx, "engine:agent-a", "tabs_remove", { closed: 3 }), { closed: off + 3 });
   // activate_tab level "show" on an engine page answers with the global id.
-  assert.deepEqual(globalizeResult(idx, "engine:titan", "show_tab", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
-  assert.deepEqual(globalizeResult(idx, "engine:titan", "bring_to_front", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
-  const env = globalizeEnv(idx, "engine:titan", {
+  assert.deepEqual(globalizeResult(idx, "engine:agent-a", "show_tab", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
+  assert.deepEqual(globalizeResult(idx, "engine:agent-a", "bring_to_front", { shown: true, tabId: 3 }), { shown: true, tabId: off + 3 });
+  const env = globalizeEnv(idx, "engine:agent-a", {
     events: [{ kind: "popup", tabId: 5, url: "", restoredFocus: false, leased: true }, { kind: "dialog" }],
   });
   assert.equal(env.events[0].tabId, off + 5);
   assert.deepEqual(env.events[1], { kind: "dialog" });
   // A refusal naming the browser's own tab id is translated; other numbers are not.
   assert.equal(
-    globalizeRefusal(idx, "engine:titan", "Tab 5 is not one of your pages (15, 50, 5)", 5),
+    globalizeRefusal(idx, "engine:agent-a", "Tab 5 is not one of your pages (15, 50, 5)", 5),
     `Tab ${off + 5} is not one of your pages (15, 50, ${off + 5})`,
   );
   assert.equal(globalizeRefusal(idx, "chrome", "Tab 5 is not yours", 5), "Tab 5 is not yours");
-  assert.equal(globalizeRefusal(idx, "engine:titan", "Tab (none) is not yours", undefined), "Tab (none) is not yours");
+  assert.equal(globalizeRefusal(idx, "engine:agent-a", "Tab (none) is not yours", undefined), "Tab (none) is not yours");
   assert.equal(hostMatches("app.example.com", ".example.com"), true);
   assert.equal(hostMatches("example.com", "example.com"), true);
   assert.equal(hostMatches("badexample.com", "example.com"), false);
@@ -208,7 +208,7 @@ async function startDaemon() {
  * long after connecting, like an engine-role guard confirming; `log` records
  * that report and every request kind, in order.
  */
-function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log } = {}) {
+function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log, refuseLease } = {}) {
   const url = `ws://127.0.0.1:${port}/${query ? `?browser=${query}` : ""}`;
   const ws = new WebSocket(url, { origin: BROWSER_EXTENSION_ORIGIN });
   const requests = [];
@@ -218,6 +218,12 @@ function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log } = {
     log?.push(req.command.kind);
     if (claimable && req.command.kind === "indicator_state" && req.command.state.state === "leased" && !claimable.includes(req.tabId)) {
       ws.send(JSON.stringify({ id: req.id, ok: false, error: `Tab ${req.tabId} is not one of your pages`, code: "not_agent_page" }));
+      return;
+    }
+    // `refuseLease(localTabId)` → a guard refusal code (e.g. engine_unconfirmed) or null.
+    const refusal = req.command.kind === "indicator_state" && req.command.state.state === "leased" ? refuseLease?.(req.tabId) : null;
+    if (refusal) {
+      ws.send(JSON.stringify({ id: req.id, ok: false, error: `refused (${refusal})`, code: refusal }));
       return;
     }
     let result = { ok: true };
@@ -285,86 +291,86 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   t.after(() => d.stop());
 
   const chrome = fakeExtension(d.relay, "", [tab(11), tab(12)]);
-  const titan = fakeExtension(d.engineRelay, "engine:titan", [tab(11, "https://shared.test/a"), tab(12)], { claimable: [11] });
-  const terra = fakeExtension(d.engineRelay, "engine:terra", [tab(21)]);
-  await Promise.all([chrome.opened, titan.opened, terra.opened]);
+  const engineA = fakeExtension(d.engineRelay, "engine:agent-a", [tab(11, "https://shared.test/a"), tab(12)], { claimable: [11] });
+  const engineB = fakeExtension(d.engineRelay, "engine:agent-b", [tab(21)]);
+  await Promise.all([chrome.opened, engineA.opened, engineB.opened]);
 
   // Wrong relay for the browser kind is refused at the upgrade.
-  await assert.rejects(fakeExtension(d.relay, "engine:titan", []).opened, /refused 400/);
+  await assert.rejects(fakeExtension(d.relay, "engine:agent-a", []).opened, /refused 400/);
   await assert.rejects(fakeExtension(d.engineRelay, "", []).opened, /refused 400/);
 
-  const titanBridge = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "titan" });
-  t.after(() => titanBridge.close());
-  assert.equal(titanBridge.sub.ok, true);
-  assert.equal(titanBridge.sub.result.protocolVersion, DAEMON_PROTOCOL_VERSION);
+  const bridgeA = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "agent-a" });
+  t.after(() => bridgeA.close());
+  assert.equal(bridgeA.sub.ok, true);
+  assert.equal(bridgeA.sub.result.protocolVersion, DAEMON_PROTOCOL_VERSION);
 
-  // Merged list: chrome + titan's engine browser, tagged; never terra's.
-  const merged = await titanBridge.call({ type: "list_tabs" });
+  // Merged list: chrome + agent A's engine browser, tagged; never agent B's.
+  const merged = await bridgeA.call({ type: "list_tabs" });
   assert.equal(merged.ok, true);
   const byBrowser = merged.result.map((x) => [x.browser, x.id]);
   const engineIds = merged.result.filter((x) => x.browser === "engine").map((x) => x.id);
   assert.deepEqual(byBrowser.filter(([b]) => b === "chrome"), [["chrome", 11], ["chrome", 12]]);
   assert.equal(engineIds.length, 2);
-  const titanTab = engineIds[0];
-  assert.ok(titanTab > TAB_ID_STRIDE);
-  assert.equal(titanTab % TAB_ID_STRIDE, 11, "same local id as a chrome tab, distinct global id");
+  const tabA = engineIds[0];
+  assert.ok(tabA > TAB_ID_STRIDE);
+  assert.equal(tabA % TAB_ID_STRIDE, 11, "same local id as a chrome tab, distinct global id");
 
   // Explicit browser filter.
-  const onlyEngine = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+  const onlyEngine = await bridgeA.call({ type: "list_tabs", browser: "engine" });
   assert.deepEqual(onlyEngine.result.map((x) => x.id), engineIds);
 
-  // Claim + exec route to titan's socket with the LOCAL id.
-  assert.equal((await titanBridge.call({ type: "switch_tab", tabId: titanTab })).ok, true);
-  const ex = await titanBridge.call({
+  // Claim + exec route to agent A's socket with the LOCAL id.
+  assert.equal((await bridgeA.call({ type: "switch_tab", tabId: tabA })).ok, true);
+  const ex = await bridgeA.call({
     type: "exec",
-    tabId: titanTab,
+    tabId: tabA,
     command: { kind: "evaluate", expression: "1" },
   });
   assert.equal(ex.ok, true);
   assert.deepEqual(ex.result, { tabSeen: 11 });
-  assert.ok(titan.requests.some((r) => r.command.kind === "evaluate" && r.tabId === 11));
+  assert.ok(engineA.requests.some((r) => r.command.kind === "evaluate" && r.tabId === 11));
   assert.ok(!chrome.requests.some((r) => r.command.kind === "evaluate"));
-  // The claim's indicator went to titan's browser only.
-  await waitFor(() => titan.requests.some((r) => r.command.kind === "indicator_state" && r.tabId === 11));
+  // The claim's indicator went to agent A's browser only.
+  await waitFor(() => engineA.requests.some((r) => r.command.kind === "indicator_state" && r.tabId === 11));
   assert.ok(!chrome.requests.some((r) => r.command.kind === "indicator_state"));
 
   // Lease-free cookie read goes to the engine browser for a held engine host.
-  const ck = await titanBridge.call({ type: "cookies", filter: { url: "https://shared.test/x" } });
+  const ck = await bridgeA.call({ type: "cookies", filter: { url: "https://shared.test/x" } });
   assert.equal(ck.ok, true);
-  assert.ok(titan.requests.some((r) => r.command.kind === "cookies"));
+  assert.ok(engineA.requests.some((r) => r.command.kind === "cookies"));
   // …and to chrome for any other host.
-  await titanBridge.call({ type: "cookies", filter: { url: "https://elsewhere.test/" } });
+  await bridgeA.call({ type: "cookies", filter: { url: "https://elsewhere.test/" } });
   assert.ok(chrome.requests.some((r) => r.command.kind === "cookies"));
 
   // An engine page the guard refuses (not claimable, or no such tab) is never
   // claimed: the claim itself fails with not_agent_page and holds no lease.
-  const off = titanTab - 11;
+  const off = tabA - 11;
   for (const refusedTab of [off + 12, off + 999]) {
-    const r = await titanBridge.call({ type: "switch_tab", tabId: refusedTab });
+    const r = await bridgeA.call({ type: "switch_tab", tabId: refusedTab });
     assert.equal(r.ok, false);
     assert.equal(r.kind, "not_agent_page");
     // The refusal names the global id the agent uses, never the browser's own.
     assert.equal(r.error, `Tab ${refusedTab} is not one of your pages`);
-    const after = await titanBridge.call({ type: "exec", tabId: refusedTab, command: { kind: "evaluate", expression: "1" } });
+    const after = await bridgeA.call({ type: "exec", tabId: refusedTab, command: { kind: "evaluate", expression: "1" } });
     assert.equal(after.error, "lease_required", "the refused claim left no lease");
   }
-  const listedAfter = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+  const listedAfter = await bridgeA.call({ type: "list_tabs", browser: "engine" });
   assert.equal(listedAfter.result.find((x) => x.id === off + 12).leasedBy, undefined);
 
-  // Terra's engine tab is out of titan's reach: refused before any hop.
-  const terraTab = new BrowserIndex().toGlobal("engine:terra", 21);
-  const denied = await titanBridge.call({ type: "switch_tab", tabId: terraTab });
+  // Agent B's engine tab is out of agent A's reach: refused before any hop.
+  const tabB = new BrowserIndex().toGlobal("engine:agent-b", 21);
+  const denied = await bridgeA.call({ type: "switch_tab", tabId: tabB });
   assert.equal(denied.ok, false);
   assert.equal(denied.kind, "not_agent_page");
-  assert.equal((await titanBridge.call({ type: "exec", tabId: terraTab, command: { kind: "evaluate", expression: "1" } })).kind, "not_agent_page");
-  assert.equal(terra.requests.filter((r) => r.command.kind !== "tabs_query").length, 0);
+  assert.equal((await bridgeA.call({ type: "exec", tabId: tabB, command: { kind: "evaluate", expression: "1" } })).kind, "not_agent_page");
+  assert.equal(engineB.requests.filter((r) => r.command.kind !== "tabs_query").length, 0);
 
   // Closing an engine page goes to its own browser with the local id, never to
   // chrome (which has a tab 11 of its own).
-  const closed = await titanBridge.call({ type: "close_tab", tabId: titanTab });
+  const closed = await bridgeA.call({ type: "close_tab", tabId: tabA });
   assert.equal(closed.ok, true);
-  assert.deepEqual(closed.result, { closed: titanTab });
-  assert.ok(titan.requests.some((r) => r.command.kind === "tabs_remove" && r.command.tabId === 11));
+  assert.deepEqual(closed.result, { closed: tabA });
+  assert.ok(engineA.requests.some((r) => r.command.kind === "tabs_remove" && r.command.tabId === 11));
   assert.ok(!chrome.requests.some((r) => r.command.kind === "tabs_remove"));
 
   // A pre-version bridge (no version, no agent id) sees exactly chrome.
@@ -373,28 +379,28 @@ test("live daemon: one socket per browser, namespaced ids, per-agent reach", asy
   assert.equal(oldBridge.sub.ok, true);
   const oldList = await oldBridge.call({ type: "list_tabs" });
   assert.deepEqual(oldList.result.map((x) => x.id), [11, 12]);
-  assert.equal((await oldBridge.call({ type: "switch_tab", tabId: titanTab })).kind, "not_agent_page");
+  assert.equal((await oldBridge.call({ type: "switch_tab", tabId: tabA })).kind, "not_agent_page");
 
-  // Per-browser disconnect: titan's engine browser goes away, chrome stays.
-  titan.ws.close();
+  // Per-browser disconnect: agent A's engine browser goes away, chrome stays.
+  engineA.ws.close();
   await waitFor(async () => {
-    const r = await titanBridge.call({ type: "list_tabs", browser: "engine" });
+    const r = await bridgeA.call({ type: "list_tabs", browser: "engine" });
     return !r.ok && /engine browser not connected/.test(r.error) && r.kind === "extension_disconnected" ? r : null;
   });
-  const stillChrome = await titanBridge.call({ type: "list_tabs", browser: "chrome" });
+  const stillChrome = await bridgeA.call({ type: "list_tabs", browser: "chrome" });
   assert.equal(stillChrome.ok, true);
   // auto with chrome up stays on chrome.
-  const auto = await titanBridge.call({ type: "list_tabs", browser: "auto" });
+  const auto = await bridgeA.call({ type: "list_tabs", browser: "auto" });
   assert.deepEqual(auto.result.map((x) => x.browser), ["chrome", "chrome"]);
 
   // Replace-on-reconnect is per browser: a second chrome socket replaces the
-  // first without touching terra's.
+  // first without touching agent B's.
   const chrome2 = fakeExtension(d.relay, "chrome", [tab(13)]);
   await chrome2.opened;
   await waitFor(() => chrome.ws.readyState === WebSocket.CLOSED, 5000, "old chrome socket replaced");
-  assert.equal(terra.ws.readyState, WebSocket.OPEN);
+  assert.equal(engineB.ws.readyState, WebSocket.OPEN);
   chrome2.ws.close();
-  terra.ws.close();
+  engineB.ws.close();
 });
 
 test("live daemon: shutdown is honoured only from a strictly newer bridge", async (t) => {
@@ -749,7 +755,7 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     const c = await client("wake-never", { hostWakeUrl: wakeUrl("wake-never"), wakeLimitMs: 400 });
     const started = Date.now();
     const err = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" }).catch((e) => e);
-    assert.match(err.message, /host application's browser did not start within/);
+    assert.match(err.message, /host application's browser started but did not connect and become ready within/);
     assert.match(err.message, /retry the call; if it keeps failing, ask the user to check the host application/);
     assert.equal(err.kind, undefined, "a plain error");
     assert.ok(Date.now() - started < 3000, "bounded by the limit");
@@ -759,7 +765,14 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     const u = await client("wake-unconfirmed", { hostWakeUrl: wakeUrl("wake-unconfirmed"), wakeLimitMs: 400 });
     await assert.rejects(
       u.send({ type: "list_tabs", browser: "engine" }),
-      /host application's browser did not start within/,
+      /host application's browser started but did not connect and become ready within/,
+    );
+    // A host that never answers the start: the browser did not start.
+    behaviour.set("wake-silent", () => new Promise(() => {}));
+    const silent = await client("wake-silent", { hostWakeUrl: wakeUrl("wake-silent"), wakeLimitMs: 400 });
+    await assert.rejects(
+      silent.send({ type: "list_tabs", browser: "engine" }),
+      /host application's browser did not start within .*retry the call/,
     );
   });
 
@@ -781,10 +794,9 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     await stuck.opened;
     const u = await client("wake-stuck", { hostWakeUrl: wakeUrl("wake-stuck"), wakeLimitMs: 400 });
     const started = Date.now();
-    await assert.rejects(
-      u.send({ type: "list_tabs", browser: "engine" }),
-      /host application's browser did not start within/,
-    );
+    const err = await u.send({ type: "list_tabs", browser: "engine" }).catch((e) => e);
+    // It is running, so the error says so rather than "did not start".
+    assert.match(err.message, /^the host application's browser is running but did not connect and become ready within \d+s — retry the call/);
     assert.ok(Date.now() - started < 3000, "bounded by the limit");
     assert.equal(posts.get("wake-stuck"), undefined);
   });
@@ -1002,4 +1014,198 @@ test("live daemon: a deadline passing while input waits on the user fails with t
   const otherReq = received.find((r) => r.command.kind === "evaluate" && r.tabId === 32);
   assert.ok(!received.some((r) => r.command.kind === "cancel_user_wait" && r.command.requestId === otherReq.id));
   assert.match(readFileSync(join(d.dir, "liveness.jsonl"), "utf8"), /"event":"ext_command_timeout"[^\n]*"userHeld":true/);
+});
+
+// ─── wake URL, resend policy, replacement policy ─────────────────────
+
+test("wake URL: loopback http(s) only; an incognito open never wakes", async () => {
+  const { parseWakeUrl, mayTargetEngine } = await import("../../dist/test-exports.mjs");
+  const logged = [];
+  const log = (m) => logged.push(m);
+  for (const ok of ["http://127.0.0.1:4100/wake", "https://localhost/wake", "http://[::1]:9/w", "http://127.1.2.3/w"])
+    assert.equal(parseWakeUrl(ok, log), new URL(ok).href, ok);
+  for (const bad of ["http://example.test/wake", "http://10.0.0.5/wake", "ftp://127.0.0.1/w", "not a url", "http://127.0.0.1.example.test/w"])
+    assert.equal(parseWakeUrl(bad, log), undefined, bad);
+  assert.equal(logged.length, 5);
+  assert.match(logged[0], /not a loopback http\(s\) URL/);
+  assert.equal(parseWakeUrl("  ", log), undefined);
+  assert.equal(logged.length, 5, "absent is not an error");
+  // The engine browser has no incognito, so such an open never starts it.
+  assert.equal(mayTargetEngine({ type: "open_tab", url: "https://a.test/", browser: "auto", incognito: true }), false);
+  assert.equal(mayTargetEngine({ type: "open_tab", url: "https://a.test/", browser: "engine", incognito: true }), false);
+});
+
+/**
+ * A stand-in daemon speaking the bridge wire. `answer(req, conn)` returns the
+ * result, or "drop" to close that connection with the request unanswered
+ * (`conn` counts connections from 1). Records every request type per connection.
+ */
+async function stubDaemon(answer) {
+  const seen = [];
+  let conns = 0;
+  const server = createServer((sock) => {
+    const conn = ++conns;
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const req = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        seen.push(`${conn}:${req.type}`);
+        const result = answer(req, conn);
+        if (result === "drop") {
+          sock.destroy();
+          return;
+        }
+        sock.write(JSON.stringify({ id: req.id, ok: true, result }) + "\n");
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const endpoint = { port: server.address().port, token: "t" };
+  return { endpoint, seen, close: () => server.close() };
+}
+
+test("bridge: a daemon connection lost during the host-browser wake is recovered and the call goes ahead once", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const stub = await stubDaemon((req, conn) => {
+    if (req.type === "subscribe") return { ok: true, protocolVersion: DAEMON_PROTOCOL_VERSION, pid: 1 };
+    if (req.type === "browser_state") return { chrome: true, engine: true, engineReady: conn > 1 };
+    if (req.type === "await_engine") return "drop"; // the daemon goes away mid-wait
+    if (req.type === "open_tab") return { ...tab(5), browser: "engine" };
+    return { ok: true };
+  });
+  const c = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint, {
+    hostBrowserId: "agent-a",
+    hostWakeUrl: "http://127.0.0.1:9/never-called",
+  });
+  t.after(() => (c.close(), stub.close()));
+  await c.connect();
+  const opened = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" });
+  assert.equal(opened.browser, "engine");
+  assert.deepEqual(stub.seen, ["1:subscribe", "1:browser_state", "1:await_engine", "2:subscribe", "2:browser_state", "2:open_tab"]);
+});
+
+test("bridge: a request in flight when the daemon connection drops is resent only when repeating it is harmless", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const dropped = new Set();
+  // Each request type is dropped the first time it is seen, answered after.
+  const stub = await stubDaemon((req) => {
+    if (req.type === "subscribe") return { ok: true, protocolVersion: DAEMON_PROTOCOL_VERSION, pid: 1 };
+    const key = req.type === "fetch" ? `fetch:${req.req.method}` : req.type;
+    if (!dropped.has(key)) {
+      dropped.add(key);
+      return "drop";
+    }
+    if (req.type === "list_tabs") return [tab(1)];
+    return { ok: true };
+  });
+  const c = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint);
+  t.after(() => (c.close(), stub.close()));
+  await c.connect();
+  const count = (type) => stub.seen.filter((x) => x.endsWith(`:${type}`)).length;
+
+  // A tab may have opened: not opened again, and the agent is told to check.
+  const err = await c.send({ type: "open_tab", url: "https://a.test/" }).catch((e) => e);
+  assert.equal(err.kind, "outcome_unknown");
+  assert.match(err.message, /may have opened; it was not opened again\. Call browser_list_tabs/);
+  assert.equal(count("open_tab"), 1, "never resent");
+  // The connection itself was recovered: the next call just works, and a
+  // read cut off mid-flight is resent.
+  assert.deepEqual((await c.send({ type: "list_tabs" })).map((x) => x.id), [1]);
+  assert.equal(count("list_tabs"), 2);
+  // A POST is not repeated; a GET is.
+  const post = await c.send({ type: "fetch", req: { url: "https://a.test/", method: "POST" } }).catch((e) => e);
+  assert.equal(post.kind, "outcome_unknown");
+  assert.match(post.message, /may have been sent; it was not sent again/);
+  assert.deepEqual(await c.send({ type: "fetch", req: { url: "https://a.test/", method: "GET" } }), { ok: true });
+  assert.equal(stub.seen.filter((x) => x.endsWith(":fetch")).length, 3);
+});
+
+test("bridge: only a bridge that needs a newer daemon replaces an older one", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const stub = await stubDaemon((req) =>
+    req.type === "subscribe" ? { ok: true, protocolVersion: 2, pid: 1 } : [tab(1)],
+  );
+  t.after(() => stub.close());
+  const replaced = [];
+  const replaceDaemonFn = async () => {
+    replaced.push(true);
+    throw new Error("test: keep the old daemon");
+  };
+  // Chrome only: an older versioned daemon serves it; the shared daemon (and
+  // every session's leases) is left alone.
+  const plain = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint, { replaceDaemonFn });
+  await plain.connect();
+  t.after(() => plain.close());
+  assert.equal(replaced.length, 0);
+  assert.equal(plain.daemonProtocolVersion, 2);
+  assert.deepEqual((await plain.send({ type: "list_tabs" })).map((x) => x.id), [1]);
+  // A bridge with a host browser needs the newer protocol and asks to replace it.
+  const withHost = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint, {
+    hostBrowserId: "agent-a",
+    replaceDaemonFn,
+  });
+  await withHost.connect();
+  t.after(() => withHost.close());
+  assert.equal(replaced.length, 1);
+});
+
+// ─── engine claims undone ────────────────────────────────────────────
+
+test("live daemon: a forced engine claim the extension refuses gives the lease back to its holder", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  let refuse = null;
+  const ext = fakeExtension(d.engineRelay, "engine:agent-a", [tab(11)], { refuseLease: () => refuse });
+  await ext.opened;
+  t.after(() => ext.ws.close());
+  const holder = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "agent-a", agentLabel: "holder" });
+  const taker = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "agent-a", agentLabel: "taker" });
+  t.after(() => (holder.close(), taker.close()));
+  const tabA = new BrowserIndex().toGlobal("engine:agent-a", 11);
+  assert.equal((await holder.call({ type: "switch_tab", tabId: tabA })).ok, true);
+
+  // The worker restarted and is unconfirmed: it refuses (and parks) the takeover.
+  refuse = "engine_unconfirmed";
+  const before = ext.requests.length;
+  const r = await taker.call({ type: "switch_tab", tabId: tabA, force: true, reason: "test" });
+  assert.equal(r.ok, false);
+  assert.equal(r.kind, "engine_unconfirmed");
+  // The holder still holds it: its actions go through, the taker's do not.
+  assert.equal((await holder.call({ type: "exec", tabId: tabA, command: { kind: "evaluate", expression: "1" } })).ok, true);
+  assert.equal((await taker.call({ type: "exec", tabId: tabA, command: { kind: "evaluate", expression: "1" } })).error, "lease_required");
+  const listed = await holder.call({ type: "list_tabs", browser: "engine" });
+  assert.equal(listed.result.find((x) => x.id === tabA).leasedBy.agentLabel, "holder");
+  // …and the extension is told so: the holder's lease is re-sent, never released.
+  await waitFor(
+    () => ext.requests.slice(before).some((q) => q.command.kind === "indicator_state" && q.command.state.agentLabel === "holder"),
+    5000,
+    "holder's lease re-sent",
+  );
+  assert.ok(!ext.requests.slice(before).some((q) => q.command.kind === "indicator_state" && q.command.state.state === "released"));
+});
+
+test("live daemon: an engine claim refused while unconfirmed holds no lease and clears the parked one", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const ext = fakeExtension(d.engineRelay, "engine:agent-b", [tab(21)], { refuseLease: () => "engine_unconfirmed" });
+  await ext.opened;
+  t.after(() => ext.ws.close());
+  const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "agent-b" });
+  t.after(() => b.close());
+  const tabB = new BrowserIndex().toGlobal("engine:agent-b", 21);
+  const r = await b.call({ type: "switch_tab", tabId: tabB });
+  assert.equal(r.ok, false);
+  assert.equal(r.kind, "engine_unconfirmed");
+  // The extension parked the lease while refusing it; the daemon undoes it.
+  await waitFor(
+    () => ext.requests.some((q) => q.tabId === 21 && q.command.kind === "indicator_state" && q.command.state.state === "released"),
+    5000,
+    "parked lease released",
+  );
+  assert.equal((await b.call({ type: "exec", tabId: tabB, command: { kind: "evaluate", expression: "1" } })).error, "lease_required");
+  const listed = await b.call({ type: "list_tabs", browser: "engine" });
+  assert.equal(listed.result.find((x) => x.id === tabB).leasedBy, undefined);
 });

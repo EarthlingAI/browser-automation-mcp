@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { startDaemon } from "./daemon/server";
 import { ensureDaemon, replaceDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
 import { startBridge } from "./bridge/mcp";
+import { parseWakeUrl } from "./bridge/wake";
 
 /**
  * Resolution order:
@@ -75,21 +76,6 @@ async function main(): Promise<void> {
       replaceDaemon(runtimeDir, scriptPath, old, requestShutdown),
     takeOverPreVersionFn: (old) => takeOverPreVersionDaemon(runtimeDir, scriptPath, old),
   });
-}
-
-function parseWakeUrl(raw: string | undefined): string | undefined {
-  const value = raw?.trim();
-  if (!value) return undefined;
-  try {
-    const u = new URL(value);
-    if (u.protocol === "http:" || u.protocol === "https:") return u.href;
-  } catch {
-    /* fall through */
-  }
-  console.error(
-    `[browser-automation-mcp] BROWSER_AUTOMATION_MCP_HOST_WAKE_URL="${value}" is not an http(s) URL; the host browser will not be started on demand`,
-  );
-  return undefined;
 }
 
 main().catch((err) => {

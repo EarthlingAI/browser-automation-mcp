@@ -4,6 +4,7 @@ import {
   BridgeRequest,
   BridgeResponse,
   BridgeTabMeta,
+  CHROME_ONLY_DAEMON_PROTOCOL,
   DAEMON_PROTOCOL_VERSION,
   DistributiveOmit,
   ExtCommand,
@@ -158,12 +159,23 @@ export class DaemonClient {
         );
       }
     } else if (
-      this.daemonProtocolVersion < DAEMON_PROTOCOL_VERSION &&
+      this.daemonProtocolVersion < this.neededDaemonProtocol() &&
       this.opts.replaceDaemonFn &&
       !this.replacing
     ) {
       await this.replaceOlderDaemon();
     }
+  }
+
+  /**
+   * The lowest daemon protocol this bridge needs. Every bump so far changed
+   * only host-browser behaviour, so only a bridge with a host browser id needs
+   * the newest; a chrome-only bridge keeps an older daemon that serves it
+   * rather than restarting the daemon (and every session's leases) shared by
+   * the agents on this machine.
+   */
+  private neededDaemonProtocol(): number {
+    return this.opts.hostBrowserId ? DAEMON_PROTOCOL_VERSION : CHROME_ONLY_DAEMON_PROTOCOL;
   }
 
   /** Stop a pre-version daemon and reconnect to one from this build; on failure stay put. */
@@ -230,39 +242,59 @@ export class DaemonClient {
 
   async send(req: DistributiveOmit<BridgeRequest, "id">): Promise<unknown> {
     if (!this.connected) await this.recover();
-    // A pre-version daemon ignores `browser` and would silently act on the
-    // user's Chrome — refuse an explicit engine request instead.
-    if (
-      this.daemonProtocolVersion === null &&
-      (req.type === "open_tab" || req.type === "list_tabs") &&
-      req.browser === "engine"
-    ) {
-      const e: any = new Error(
-        "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (engine or machine restart); until then use browser:\"chrome\"",
-      );
-      e.kind = "daemon_outdated";
-      throw e;
-    }
-    await this.wakeHostBrowserIfNeeded(req);
-    try {
+    // Set once the request itself is handed to the socket: a connection lost
+    // before that (e.g. during the host-browser wake) loses nothing.
+    let sent = false;
+    const attempt = async (): Promise<unknown> => {
+      this.refuseEngineOnPreVersionDaemon(req);
+      await this.wakeHostBrowserIfNeeded(req);
+      sent = true;
       return await this.sendOnce(req);
+    };
+    try {
+      return await attempt();
     } catch (err) {
       if (this.isConnectionError(err) && !this.connected) {
         await this.recover();
-        return await this.sendOnce(req);
+        // In flight when the connection dropped: it may already have run.
+        // Send it again only when running it twice does no harm.
+        if (sent && !this.neverWritten(err) && !safeToResend(req)) throw outcomeUnknown(req);
+        sent = false;
+        return await attempt();
       }
       // Narrow extension-not-connected retry: the extension service worker
       // sleeps aggressively and the first call after a long idle window can
       // race the reconnect. One ~500ms retry recovers transparently; if the
       // retry also fails, propagate the error with the recovery hint intact.
       // MV3 SW cold-wake is empirically ~300-400ms — 500ms leaves headroom
-      // without making the warm-path noticeably slower.
+      // without making the warm-path noticeably slower. The daemon refuses
+      // before forwarding anything, so this resend never runs a call twice.
       if (this.isExtensionDisconnect(err)) {
         await new Promise((r) => setTimeout(r, 500));
         return await this.sendOnce(req);
       }
       throw err;
     }
+  }
+
+  /** A pre-version daemon ignores `browser` and would silently act on the user's Chrome. */
+  private refuseEngineOnPreVersionDaemon(req: DistributiveOmit<BridgeRequest, "id">): void {
+    if (
+      this.daemonProtocolVersion === null &&
+      (req.type === "open_tab" || req.type === "list_tabs") &&
+      req.browser === "engine"
+    ) {
+      const e: any = new Error(
+        "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (for example when the host application or this machine restarts); until then use browser:\"chrome\"",
+      );
+      e.kind = "daemon_outdated";
+      throw e;
+    }
+  }
+
+  /** sendOnce refused before writing anything: the request never left this process. */
+  private neverWritten(err: unknown): boolean {
+    return err instanceof Error && err.message === "daemon not connected";
   }
 
   /**
@@ -442,4 +474,36 @@ export class DaemonClient {
       /* ignore */
     }
   }
+}
+
+type Req = DistributiveOmit<BridgeRequest, "id">;
+
+/**
+ * May a request that was in flight when the daemon connection dropped be sent
+ * again? It may already have run. Opening a tab twice opens two, and a
+ * non-GET/HEAD fetch may repeat a side effect, so those are not resent. Every
+ * other request is harmless to repeat: reads, claims and releases converge on
+ * the same state; closing a closed tab at worst reports that it is gone; and
+ * an `exec` cannot act twice, because leases die with the connection (the
+ * daemon that answers the retry is a fresh one holding none, or the same one,
+ * which released this session's leases when the socket closed), so the
+ * resend fails `lease_required` instead of acting again.
+ */
+function safeToResend(req: Req): boolean {
+  if (req.type === "open_tab") return false;
+  if (req.type === "fetch") {
+    const method = (req.req.method ?? "GET").toUpperCase();
+    return method === "GET" || method === "HEAD";
+  }
+  return true;
+}
+
+function outcomeUnknown(req: Req): Error {
+  const msg =
+    req.type === "open_tab"
+      ? "The connection to the browser daemon dropped while the tab was being opened, so it may have opened; it was not opened again. Call browser_list_tabs to check before opening it again."
+      : "The connection to the browser daemon dropped while the request was in flight, so it may have been sent; it was not sent again. Check whether it took effect before repeating it.";
+  const e: any = new Error(msg);
+  e.kind = "outcome_unknown";
+  return e;
 }

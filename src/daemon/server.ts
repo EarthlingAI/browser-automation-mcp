@@ -72,8 +72,8 @@ const ENGINE_DISCONNECT_RECOVERY_HINT =
  * reads it once at startup and stamps it onto every `IndicatorState` so the
  * extension can render the group title without needing its own config plumbing.
  *
- * Read once at module load — the daemon is restarted alongside the engine, so
- * a host config change always lands via a fresh process.
+ * Read once at module load: a changed value takes effect when the daemon next
+ * starts.
  */
 const TAB_GROUP_BRAND =
   process.env.BROWSER_EXTENSION_TAB_GROUP_LABEL?.trim() || "Automation";

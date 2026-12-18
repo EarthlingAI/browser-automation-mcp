@@ -788,6 +788,17 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  */
 export const DAEMON_PROTOCOL_VERSION = 4;
 
+/**
+ * The daemon protocol a bridge WITHOUT a host browser id needs. A bridge
+ * replaces an older daemon only when it needs something that daemon lacks:
+ * a replacement restarts the daemon every agent on this machine shares and
+ * drops every session's leases. Versions 2-4 changed only host-browser
+ * behaviour, so a chrome-only bridge keeps any versioned daemon. Raise this
+ * (with DAEMON_PROTOCOL_VERSION) only when a bump changes what a bridge
+ * driving the user's Chrome alone depends on.
+ */
+export const CHROME_ONLY_DAEMON_PROTOCOL = 1;
+
 /** A browser a tab can live in. */
 export type BrowserKind = "chrome" | "engine";
 /** Tool-level browser choice; "auto" = chrome when connected, else engine. */

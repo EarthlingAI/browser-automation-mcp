@@ -18,7 +18,7 @@ const G = await import(`data:text/javascript;base64,${Buffer.from(src).toString(
 
 const ROLE = { role: "engine" };
 const HOST = {
-  hostBrowserId: "titan",
+  hostBrowserId: "agent-a",
   relayPort: 40123,
   baseUrl: "http://host.test",
   claimablePath: "/agent/claimable",

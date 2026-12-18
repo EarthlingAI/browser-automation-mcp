@@ -45,7 +45,9 @@ type Req = DistributiveOmit<BridgeRequest, "id">;
  * an idle one holds none.
  */
 export function mayTargetEngine(req: Req): boolean {
-  if (req.type === "open_tab") return req.browser !== "chrome";
+  // An incognito tab can only be Chrome's: the host browser has no incognito,
+  // so starting it would only end in that refusal.
+  if (req.type === "open_tab") return req.browser !== "chrome" && !req.incognito;
   if (req.type === "list_tabs") return req.browser === "engine" || req.browser === "auto";
   return false;
 }
@@ -94,9 +96,15 @@ const CHECK_HOST = "ask the user to check the host application";
 async function runWake(opts: WakeOptions): Promise<void> {
   const limitMs = opts.limitMs ?? HOST_BROWSER_START_LIMIT_MS;
   const deadline = Date.now() + limitMs;
+  const secs = Math.round(limitMs / 1000);
+  const retry = `retry the call; if it keeps failing, ${CHECK_HOST}`;
+  // Each failure names the phase it stopped in: the host never answered the
+  // start, or the browser runs but its extension never connected and confirmed.
   const notStarted = () =>
+    new Error(`the host application's browser did not start within ${secs}s — ${retry}`);
+  const notReady = (running: string) =>
     new Error(
-      `the host application's browser did not start within ${Math.round(limitMs / 1000)}s — retry the call; if it keeps failing, ${CHECK_HOST}`,
+      `the host application's browser ${running} but did not connect and become ready within ${secs}s — ${retry}`,
     );
   if (!opts.alreadyRunning) {
     let res: Response;
@@ -112,12 +120,13 @@ async function runWake(opts: WakeOptions): Promise<void> {
     // Drain the body so the connection is released; its content is not needed.
     await res.text().catch(() => "");
   }
+  const running = opts.alreadyRunning ? "is running" : "started";
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw notStarted();
+  if (remaining <= 0) throw notReady(running);
   try {
     await opts.awaitReady(remaining);
   } catch (e: any) {
-    if (e?.kind === "engine_wait_timeout") throw notStarted();
+    if (e?.kind === "engine_wait_timeout") throw notReady(running);
     throw e;
   }
 }
@@ -144,4 +153,35 @@ async function refusal(res: Response): Promise<Error> {
 
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/**
+ * The wake URL from the environment, or undefined (with a logged reason) when
+ * it is absent or unusable. Loopback http(s) only: the host application runs
+ * on this machine, and the POST carries no auth header, so a route anywhere
+ * else is a misconfiguration this bridge must not follow.
+ */
+export function parseWakeUrl(
+  raw: string | undefined,
+  log: (msg: string) => void = (m) => console.error(m),
+): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  let u: URL | undefined;
+  try {
+    u = new URL(value);
+  } catch {
+    /* reported below */
+  }
+  if (u && (u.protocol === "http:" || u.protocol === "https:") && isLoopbackHost(u.hostname)) return u.href;
+  log(
+    `[browser-automation-mcp] BROWSER_AUTOMATION_MCP_HOST_WAKE_URL="${value}" is not a loopback http(s) URL; the host browser will not be started on demand`,
+  );
+  return undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (h === "localhost" || h === "[::1]") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
 }

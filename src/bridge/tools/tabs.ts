@@ -9,6 +9,7 @@ import {
 import { TabInfo } from "../../protocol";
 import { TAB_ID_STRIDE } from "../../daemon/browsers";
 import { coerceBoolean } from "./coerce";
+import { HOST_BROWSER_START_LIMIT_MS } from "../wake";
 
 const ENGINE_DESC =
   '"engine" = a browser run by the host application that embeds this server; its pages are shared with the user, who may be using them';
@@ -38,7 +39,8 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     action: "tab",
     title: "List browser tabs",
     description:
-      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. In the engine browser only the pages you may use are listed. Lease-free.",
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
+      `With browser:"engine", when the engine browser is not running the host application may start it first and the call waits until it is ready — up to ${HOST_BROWSER_START_LIMIT_MS / 1000} s; without \`browser\` nothing is started and only connected browsers are listed.`,
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,

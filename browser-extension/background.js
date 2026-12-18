@@ -176,12 +176,12 @@ function connect() {
       type: "hello",
       version: chrome.runtime.getManifest().version,
       swStartedAt: SW_STARTED_AT,
-      ...(ENGINE_ROLE ? { engineConfirmed: guard.isConfirmed(), realm: REALM_ID } : {}),
+      ...(ENGINE_ROLE ? { engineConfirmed: servingConfirmed, realm: REALM_ID } : {}),
     });
     // Engine role: a (re)connect re-announces a confirmation the daemon
     // forgot with the previous socket, as an event too — a daemon that
     // predates the hello flag reads only this.
-    if (ENGINE_ROLE && guard.isConfirmed()) announceConfirmed();
+    if (ENGINE_ROLE && servingConfirmed) announceConfirmed();
     void emitInitialTabs();
   });
   sock.addEventListener("message", (ev) => void handleMessage(ev.data));
@@ -228,6 +228,12 @@ function send(msg) {
 }
 
 /** Engine role: tell the daemon this browser can serve (await_engine waits for it). */
+// Engine role: true once the guard's confirm hooks have started — the set is
+// known AND the first tab mapping has been attempted, so a tab list answers
+// with the claimable pages. guard.isConfirmed() turns true earlier (before
+// that mapping), so it must not be what tells the daemon this browser serves.
+let servingConfirmed = false;
+
 function announceConfirmed() {
   if (send({ type: "engine_confirmed" })) relayDiag.confirmAnnounced();
 }
@@ -402,17 +408,21 @@ if (ENGINE_ROLE) {
     // Tell the daemon this browser can serve: a call that started the host
     // browser on demand waits for exactly this (await_engine). If the relay
     // is not open yet, its open handler announces it (hello + this event).
+    // The hooks run after the first apply's tab mapping, so from here the
+    // tab list already holds the claimable pages.
+    servingConfirmed = true;
     announceConfirmed();
     for (const [tabId, state] of pendingIndicators) {
       pendingIndicators.delete(tabId);
       // assertTab re-maps on a miss, so a lease parked before the tab
-      // mapping was known is still replayed.
+      // mapping was known is still replayed. One lease failing never
+      // strands the others.
       try {
         await guard.assertTab(tabId, "lease");
-      } catch {
-        continue;
+        await applyIndicatorState(tabId, state);
+      } catch (e) {
+        console.error(`[browser-bg] parked lease on tab ${tabId} not replayed:`, e?.message ?? e);
       }
-      await applyIndicatorState(tabId, state);
     }
   });
   guard.onChange(async ({ added, removed }) => {
