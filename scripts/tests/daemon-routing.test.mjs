@@ -35,6 +35,8 @@ import {
   SERVER_INSTRUCTIONS,
   DAEMON_PROTOCOL_VERSION,
   BROWSER_EXTENSION_ORIGIN,
+  extTimeoutError,
+  USER_HELD_MESSAGE,
 } from "../../dist/test-exports.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -943,4 +945,61 @@ test("bridge on an older daemon without engineReady keeps the connected-means-go
   assert.equal(opened.browser, "engine");
   assert.deepEqual(seen, ["subscribe", "browser_state", "open_tab"], "no await_engine on an older daemon");
   assert.equal(posts, 0);
+});
+
+// ─── input waiting for the user to let go (engine role) ──────────────
+
+test("deadline error: the user-held message only while the extension reports the wait", () => {
+  const held = extTimeoutError(7, true);
+  assert.equal(held.message, "The user held a key or button on this page for the whole call; try again.");
+  assert.equal(held.message, USER_HELD_MESSAGE);
+  assert.equal(held.kind, "user_held");
+  assert.equal(held.hint, undefined);
+  const plain = extTimeoutError(7, false);
+  assert.equal(plain.message, "extension timeout");
+  assert.equal(plain.kind, "extension_timeout");
+  assert.match(plain.hint, /tabId 7/);
+});
+
+test("live daemon: a deadline passing while input waits on the user fails with the user-held error and cancels the wait", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const ws = new WebSocket(`ws://127.0.0.1:${d.engineRelay}/?browser=engine:hold`, { origin: BROWSER_EXTENSION_ORIGIN });
+  const received = [];
+  ws.on("message", (raw) => {
+    const req = JSON.parse(String(raw));
+    received.push(req);
+    if (req.command.kind === "evaluate") {
+      // Stand-in for an input command (the daemon tracks the request, not the
+      // kind): 31 waits until the deadline; 32 waited and then let go.
+      ws.send(JSON.stringify({ type: "user_hold", requestId: req.id, waiting: true }));
+      if (req.tabId === 32) ws.send(JSON.stringify({ type: "user_hold", requestId: req.id, waiting: false }));
+      return; // never answers: the per-call deadline ends both
+    }
+    ws.send(JSON.stringify({ id: req.id, ok: true, result: { ok: true } }));
+  });
+  await new Promise((r, j) => (ws.once("open", r), ws.once("error", j)));
+  t.after(() => ws.close());
+  for (const id of [31, 32]) ws.send(JSON.stringify({ type: "tab_updated", tab: tab(id) }));
+  ws.send(JSON.stringify({ type: "hello", version: "x", engineConfirmed: true }));
+  const off = new BrowserIndex().toGlobal("engine:hold", 0);
+  const run = async (local) => {
+    const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "hold" });
+    t.after(() => b.close());
+    assert.equal((await b.call({ type: "switch_tab", tabId: off + local })).ok, true);
+    // evaluate with timeout 1 ms: the daemon's existing deadline is 1 ms + 5 s.
+    return b.call({ type: "exec", tabId: off + local, command: { kind: "evaluate", expression: "1", timeout: 1 } });
+  };
+  const [held, released] = await Promise.all([run(31), run(32)]);
+  assert.equal(held.ok, false);
+  assert.equal(held.error, USER_HELD_MESSAGE);
+  assert.equal(held.kind, "user_held");
+  // The call is over, so its wait is cancelled — the input never lands late.
+  const evalReq = received.find((r) => r.command.kind === "evaluate" && r.tabId === 31);
+  await waitFor(() => received.some((r) => r.command.kind === "cancel_user_wait" && r.command.requestId === evalReq.id), 5000, "cancel");
+  // A call that stopped waiting and then wedged is an ordinary timeout, never cancelled.
+  assert.equal(released.kind, "extension_timeout");
+  const otherReq = received.find((r) => r.command.kind === "evaluate" && r.tabId === 32);
+  assert.ok(!received.some((r) => r.command.kind === "cancel_user_wait" && r.command.requestId === otherReq.id));
+  assert.match(readFileSync(join(d.dir, "liveness.jsonl"), "utf8"), /"event":"ext_command_timeout"[^\n]*"userHeld":true/);
 });

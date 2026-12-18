@@ -18,6 +18,7 @@ import {
   ExtResponse,
   ExtCommand,
   ExtEvent,
+  ExtCancelUserWait,
   IndicatorState,
   TabInfo,
   TabId,
@@ -30,7 +31,7 @@ import {
   BROWSER_EXTENSION_ORIGIN,
 } from "../protocol";
 import { TabLeaseManager } from "./leases";
-import { inferExtTimeout } from "./timeouts";
+import { extTimeoutError, inferExtTimeout } from "./timeouts";
 import {
   BrowserIndex,
   BrowserKey,
@@ -110,6 +111,8 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   const browserIdx = new BrowserIndex();
   let shuttingDown = false;
   const pendingExt = new Map<string, (m: ExtResponse) => void>();
+  // Extension requests waiting for the user to let go of the page (user_hold).
+  const userHolds = new Set<string>();
   const tabsCache = new Map<TabId, TabInfo>();
   /**
    * Per-tab environment state captured off the most recent extension response
@@ -342,6 +345,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     "tab_updated",
     "popup_opened",
     "engine_confirmed",
+    "user_hold",
   ]);
   const unknownExtCounts = new Map<string, number>();
   function journalUnknown(key: BrowserKey, type: string, sample: string): void {
@@ -424,6 +428,10 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       // only for the socket it is on: a replaced socket's late message must
       // not mark the new one.
       if (current) markConfirmed(key, "event");
+    } else if (ev.type === "user_hold") {
+      const requestId = typeof ev.requestId === "string" ? ev.requestId : "";
+      if (ev.waiting === true && pendingExt.has(requestId)) userHolds.add(requestId);
+      else userHolds.delete(requestId);
     } else if (ev.type === "popup_opened") {
       tabsCache.set(ev.tab.id, ev.tab);
       // Auto-lease the popup to the opener's session: the popup IS the
@@ -514,6 +522,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       const id = randomBytes(8).toString("hex");
       const req: ExtRequest = { id, tabId: localTabId, command: wire };
       pendingExt.set(id, (m) => {
+        userHolds.delete(id);
         // Environment passthrough: the extension stamps per-tab env state on
         // BOTH ok and error responses; park it for the enclosing bridge exec
         // to consume (handleBridgeLine) since `resolve(m.result)` drops the
@@ -544,12 +553,16 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       });
       setTimeout(() => {
         if (pendingExt.delete(id)) {
-          journal("ext_command_timeout", { kind: command.kind, tabId });
-          const err: any = new Error("extension timeout");
-          err.kind = "extension_timeout";
-          err.tabId = tabId;
-          err.hint = `extension call timed out (tabId ${tabId ?? "n/a"}); check that the tab is still alive and the extension is responsive`;
-          reject(err);
+          const waitingOnUser = userHolds.delete(id);
+          journal("ext_command_timeout", { kind: command.kind, tabId, ...(waitingOnUser ? { userHeld: true } : {}) });
+          // The call is over: its input must not land when the user lets go.
+          if (waitingOnUser && sock.readyState === WebSocket.OPEN) {
+            const cancel: ExtCancelUserWait = { command: { kind: "cancel_user_wait", requestId: id } };
+            try {
+              sock.send(JSON.stringify(cancel));
+            } catch {}
+          }
+          reject(extTimeoutError(tabId, waitingOnUser));
         }
       }, inferExtTimeout(command));
       sock.send(JSON.stringify(req));

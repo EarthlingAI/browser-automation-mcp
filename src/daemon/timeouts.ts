@@ -67,6 +67,27 @@ const FAST_ACTION_KINDS = new Set<ExtCommand["kind"]>([
   "resolve_ref",
 ]);
 
+/** What the agent reads when the deadline passes while its input waits on the user. */
+export const USER_HELD_MESSAGE =
+  "The user held a key or button on this page for the whole call; try again.";
+
+/**
+ * The error for an extension call whose watchdog (`inferExtTimeout`) fired.
+ * `waitingOnUser`: the extension reported (`user_hold`) that the call was
+ * still waiting for the user to let go of the page — not a wedged extension.
+ */
+export function extTimeoutError(tabId: number | undefined, waitingOnUser: boolean): Error {
+  const err: any = new Error(waitingOnUser ? USER_HELD_MESSAGE : "extension timeout");
+  err.tabId = tabId;
+  if (waitingOnUser) {
+    err.kind = "user_held";
+    return err;
+  }
+  err.kind = "extension_timeout";
+  err.hint = `extension call timed out (tabId ${tabId ?? "n/a"}); check that the tab is still alive and the extension is responsive`;
+  return err;
+}
+
 export function inferExtTimeout(command: ExtCommand): number {
   if (command.kind === "wait_for") {
     return (command.timeout ?? WAIT_FOR_DEFAULT_MS) + WAIT_FOR_BUFFER_MS;

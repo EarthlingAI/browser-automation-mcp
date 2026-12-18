@@ -75,6 +75,7 @@ function makeEnv({ targets = [], claimable = null, ownerInput = {}, tokens = ["t
     calls,
     timers,
     bringUp: (s, o = {}) => ((engineUp = true), (set = s), (owner = o)),
+    takeDown: () => (engineUp = false),
   };
 }
 
@@ -167,7 +168,12 @@ test("push update: added and revoked tabs reach the change hook at once", async 
   assert.equal(confirms, 1);
   await env.guard.update({ targets: ["B"], owner_input: {} });
   assert.equal(confirms, 1, "confirm hook fires once per worker life");
-  assert.deepEqual(changes.at(-1), { added: [2], removed: [1] });
+  // The revocation is reported at once (from the mapping already held), the
+  // adoption once the re-map maps it: two diffs, each change exactly once.
+  assert.deepEqual(changes.slice(-2), [
+    { added: [], removed: [1] },
+    { added: [2], removed: [] },
+  ]);
   const e = await refusal(env.guard.assertTab(1, "click"));
   assert.equal(e.code, G.NOT_AGENT_PAGE);
   await env.guard.assertTab(2, "click");
@@ -338,6 +344,8 @@ test("concurrent applies: the first to finish its remap runs the confirm hooks, 
 
 test("a revoked page is refused at once, even while the new set's remap is in flight", async () => {
   const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A", "B"] });
+  const changes = [];
+  env.guard.onChange((d) => changes.push(d));
   await env.guard.start();
   assert.equal(env.guard.tabAllowed(2), true);
   env.chromeApi.debugger.getTargets = () => new Promise(() => {});
@@ -345,13 +353,16 @@ test("a revoked page is refused at once, even while the new set's remap is in fl
   await new Promise((r) => setImmediate(r));
   assert.equal(env.guard.tabAllowed(2), false);
   assert.equal(env.guard.tabAllowed(1), true);
+  // The revocation reaches the change hook at once (detach, lease drop), not
+  // only after a tab mapping that may never come.
+  assert.deepEqual(changes.at(-1), { added: [], removed: [2] });
   assert.deepEqual(env.guard.explainTab(2), {
     tabId: 2,
     active: true,
     state: "confirmed",
     targetId: "B",
     targetClaimable: false,
-    inAllowedTabs: true,
+    inAllowedTabs: false, // dropped from the allowed tabs at once, not after the re-map
     allowed: false,
   });
 });
@@ -414,4 +425,230 @@ test("relay diagnostics count dropped sends by type, keep the last few, and reco
   const first = G.createRelayDiagnostics();
   first.dropped({ type: "engine_confirmed" }, 0, 1);
   assert.equal(first.status().lastDropped[0].readyState, "connecting");
+});
+
+// ─── every tab-mapping swap reports its diff ─────────────────────────
+
+test("an adoption absorbed by assertTab's re-map still reaches the change hook", async () => {
+  const targets = [[1, "A"]];
+  const env = makeEnv({ targets, claimable: ["A", "C"] }); // C has no tab yet
+  const changes = [];
+  env.guard.onChange((d) => changes.push(d));
+  await env.guard.start();
+  assert.deepEqual(changes, [{ added: [1], removed: [] }]);
+  targets.push([3, "C"]); // the host's page now has a tab
+  await env.guard.assertTab(3, "click"); // its re-map absorbs the adoption
+  assert.deepEqual(changes.at(-1), { added: [3], removed: [] });
+  // The next apply sees no new difference and reports nothing twice.
+  await env.guard.update({ targets: ["A", "C"], owner_input: {} });
+  assert.equal(changes.filter((c) => c.added.includes(3)).length, 1);
+});
+
+test("a revocation absorbed by a concurrent re-map is reported exactly once", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A", "B"] });
+  const changes = [];
+  env.guard.onChange((d) => changes.push(d));
+  await env.guard.start();
+  let release;
+  const real = env.chromeApi.debugger.getTargets;
+  env.chromeApi.debugger.getTargets = () => new Promise((r) => (release = () => r(real())));
+  const applying = env.guard.update({ targets: ["A"], owner_input: {} });
+  env.chromeApi.debugger.getTargets = real;
+  await env.guard.tabOfTarget("A"); // a re-map completing while the apply's is in flight
+  release();
+  await applying;
+  assert.equal(changes.filter((c) => c.removed.includes(2)).length, 1);
+  assert.equal(env.guard.tabAllowed(2), false);
+});
+
+// ─── payload order (seq) ─────────────────────────────────────────────
+
+/** A guard whose claimable fetch answers only when the test says so. */
+function makeOrderedEnv(targets) {
+  const answers = [];
+  const fetchFn = async (url) => {
+    if (url === "host.json") return { ok: true, json: async () => ({ ...HOST, token: "t" }) };
+    return new Promise((r) => answers.push((body) => r({ ok: true, status: 200, json: async () => body, text: async () => "" })));
+  };
+  const guard = G.createEngineGuard({
+    role: { ...ROLE },
+    chromeApi: { debugger: { getTargets: async () => targets.map(([tabId, id]) => ({ type: "page", tabId, id })) } },
+    fetchFn,
+    hostUrl: "host.json",
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  const answer = async (body) => {
+    while (!answers.length) await new Promise((r) => setImmediate(r));
+    answers.shift()(body);
+  };
+  return { guard, answer };
+}
+
+test("seq: a delayed fetch answer older than an applied push does not re-admit a revoked page", async () => {
+  const { guard, answer } = makeOrderedEnv([[1, "A"], [2, "B"]]);
+  const first = guard.start();
+  await answer({ targets: ["A", "B"], owner_input: {}, seq: 3 });
+  await first;
+  assert.equal(guard.tabAllowed(2), true);
+  const inFlight = guard.refresh(); // its answer was written at seq 4…
+  await guard.update({ targets: ["A"], owner_input: {}, owner_held: [], seq: 5 }); // …the push revoking B at 5
+  assert.equal(guard.tabAllowed(2), false);
+  await answer({ targets: ["A", "B"], owner_input: {}, owner_held: ["A"], seq: 4 });
+  await inFlight;
+  assert.equal(guard.tabAllowed(2), false, "stale answer ignored");
+  assert.equal(guard.userHolding(1), false, "owner_held follows the same order");
+  assert.equal(guard.status().diagnostics.staleSkipped, 1);
+  // An equal seq is not newer either; a newer one applies.
+  await guard.update({ targets: ["A", "B"], owner_input: {}, seq: 5 });
+  assert.equal(guard.tabAllowed(2), false);
+  await guard.update({ targets: ["A", "B"], owner_input: {}, owner_held: ["A"], seq: 6 });
+  assert.equal(guard.tabAllowed(2), true);
+  assert.equal(guard.userHolding(1), true);
+});
+
+test("seq: a new launch resets the order; a payload without seq still applies", async () => {
+  const { guard, answer } = makeOrderedEnv([[1, "A"], [2, "B"]]);
+  const first = guard.start();
+  await answer({ targets: ["A", "B"], owner_input: {}, seq: 40, launch: "g1" });
+  await first;
+  await guard.update({ targets: ["A"], owner_input: {}, seq: 1, launch: "g2" }); // host relaunched
+  assert.equal(guard.tabAllowed(2), false);
+  await guard.update({ targets: ["A", "B"], owner_input: {}, seq: 39, launch: "g1" }); // a different launch is applied
+  assert.equal(guard.tabAllowed(2), true);
+  await guard.update({ targets: ["A"], owner_input: {} }); // a host that sends no seq
+  assert.equal(guard.tabAllowed(2), false);
+});
+
+// ─── input waits while the user holds a key, button or touch ─────────
+
+/** Run `act` only after the guard lets input through — the dispatcher's shape. */
+function inputCall(guard, tabId, requestId = "r1") {
+  const call = { acted: false, waited: false };
+  call.done = guard
+    .waitForUserRelease(tabId, { requestId, onWait: () => (call.waited = true) })
+    .then((ms) => {
+      call.acted = true;
+      return ms;
+    });
+  return call;
+}
+const tick = () => new Promise((r) => setImmediate(r));
+
+test("hold: input waits while the user holds the page and proceeds on a payload without it", async () => {
+  let t = 1000;
+  const targets = [[1, "A"], [2, "B"]];
+  const env = makeEnv({ targets, claimable: ["A", "B"] });
+  const guard = G.createEngineGuard({
+    role: { ...ROLE },
+    chromeApi: env.chromeApi,
+    fetchFn: async (url) =>
+      url === "host.json"
+        ? { ok: true, json: async () => ({ ...HOST, token: "t" }) }
+        : { ok: true, status: 200, json: async () => ({ targets: ["A", "B"], owner_input: {}, owner_held: ["A"], launch: "L", seq: 0 }) },
+    hostUrl: "host.json",
+    setTimer: () => 0,
+    clearTimer: () => {},
+    now: () => t,
+  });
+  await guard.start();
+  assert.equal(guard.userHolding(1), true);
+  const call = inputCall(guard, 1);
+  await tick();
+  assert.equal(call.waited, true);
+  assert.equal(call.acted, false, "no input while held");
+  // Another held-free page is not held up.
+  assert.equal(await guard.waitForUserRelease(2), null);
+  // A payload still holding A keeps waiting; one without A releases it.
+  await guard.update({ targets: ["A", "B"], owner_input: {}, owner_held: ["A"], launch: "L", seq: 1 });
+  await tick();
+  assert.equal(call.acted, false);
+  t = 1750;
+  await guard.update({ targets: ["A", "B"], owner_input: {}, owner_held: [], launch: "L", seq: 2 });
+  assert.equal(await call.done, 750, "ms waited");
+  assert.equal(call.acted, true);
+});
+
+test("hold: a replaced set from a later payload releases a waiter whose release push was missed", async () => {
+  const { guard, answer } = makeOrderedEnv([[1, "A"]]);
+  const first = guard.start();
+  await answer({ targets: ["A"], owner_input: {}, owner_held: ["A"], launch: "L", seq: 4 });
+  await first;
+  const call = inputCall(guard, 1);
+  await tick();
+  assert.equal(call.waited, true);
+  // seq 5 (the release) never arrived; a fetch answers with the current state.
+  const fetched = guard.refresh();
+  await answer({ targets: ["A"], owner_input: {}, owner_held: [], launch: "L", seq: 6 });
+  await fetched;
+  assert.equal(typeof (await call.done), "number");
+  assert.equal(call.acted, true);
+});
+
+test("hold: reads never wait; only input and page-moving commands do", async () => {
+  for (const kind of ["navigate", "navigate_back", "click", "click_xy", "draw", "type", "select_option", "hover", "scroll", "upload", "press_key", "drag", "drop"])
+    assert.equal(G.dispatchesInput({ kind }), true, kind);
+  assert.equal(G.dispatchesInput({ kind: "clipboard", op: "write" }), true);
+  for (const kind of ["snapshot_capture", "evaluate", "tabs_query", "network_requests", "console_messages", "cookies", "fetch", "resolve_ref", "wait_for", "annotate_image", "indicator_state", "resize", "set_focus_emulation", "handle_dialog"])
+    assert.equal(G.dispatchesInput({ kind }), false, kind);
+  assert.equal(G.dispatchesInput({ kind: "clipboard", op: "read" }), false);
+  assert.equal(G.dispatchesInput(undefined), false);
+});
+
+test("hold: a tab leaving the set ends its waiter with not_agent_page and never acts", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A", "B"] });
+  await env.guard.start();
+  await env.guard.update({ targets: ["A", "B"], owner_input: {}, owner_held: ["B"] });
+  const call = inputCall(env.guard, 2);
+  await tick();
+  await env.guard.update({ targets: ["A"], owner_input: {}, owner_held: [] });
+  const e = await refusal(call.done);
+  assert.equal(e.code, G.NOT_AGENT_PAGE);
+  assert.equal(call.acted, false);
+  // A tab closed while waiting ends the same way.
+  await env.guard.update({ targets: ["A"], owner_input: {}, owner_held: ["A"] });
+  const closing = inputCall(env.guard, 1, "r2");
+  await tick();
+  env.guard.forgetTab(1);
+  assert.equal((await refusal(closing.done)).code, G.NOT_AGENT_PAGE);
+  assert.equal(closing.acted, false);
+});
+
+test("hold: losing the feed ends every waiter without acting; a deadline cancel ends one", async () => {
+  const env = makeEnv({ targets: [[1, "A"], [2, "B"]], claimable: ["A", "B"] });
+  await env.guard.start();
+  await env.guard.update({ targets: ["A", "B"], owner_input: {}, owner_held: ["A", "B"] });
+  const a = inputCall(env.guard, 1, "ra");
+  const b = inputCall(env.guard, 2, "rb");
+  await tick();
+  // The call's deadline passed for one of them.
+  env.guard.cancelHoldWait("rb");
+  assert.equal((await refusal(b.done)).code, G.USER_HELD);
+  // The connection carrying the calls closed: the rest end, nothing acts on the stale set.
+  env.guard.abortHoldWaits("the connection to the automation server closed");
+  const e = await refusal(a.done);
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  assert.match(e.message, /nothing was done/);
+  assert.equal(a.acted || b.acted, false);
+});
+
+test("hold: the host becoming unreachable while confirmed ends waiters without acting", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"] });
+  await env.guard.start();
+  await env.guard.update({ targets: ["A"], owner_input: {}, owner_held: ["A"] });
+  const call = inputCall(env.guard, 1);
+  await tick();
+  env.takeDown(); // the host no longer answers
+  await env.guard.refresh();
+  const e = await refusal(call.done);
+  assert.equal(e.code, G.ENGINE_UNCONFIRMED);
+  assert.match(e.message, /not reachable/);
+  assert.equal(call.acted, false);
+  assert.equal(env.guard.isConfirmed(), true, "the guard stays confirmed; only waits end");
+});
+
+test("hold: the user's own Chrome (no role) never waits", async () => {
+  const guard = G.createEngineGuard({ role: {}, chromeApi: {}, fetchFn: async () => assert.fail("no fetch"), hostUrl: "x" });
+  assert.equal(await guard.waitForUserRelease(1, { onWait: () => assert.fail("must not wait") }), null);
+  assert.equal(guard.userHolding(1), false);
 });

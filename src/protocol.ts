@@ -118,6 +118,12 @@ export interface TabEnvState {
    * OR-accumulated across the hops of one tool call.
    */
   userActed?: boolean;
+  /**
+   * Engine browser only: this call's input waited this many ms (integer) for
+   * the user to let go of a key, mouse button or touch on the page before it
+   * acted. Summed across the hops of one tool call.
+   */
+  waitedForUserMs?: number;
   /** A native file chooser was intercepted and is awaiting fulfilment via browser_upload. */
   fileChooser?: {
     /** CDP chooser mode: "selectSingle" | "selectMultiple". */
@@ -734,7 +740,24 @@ export type ExtEvent =
    * closes or is replaced. Any other event type is journalled
    * (`ext_unknown_message`), never acted on.
    */
-  | { type: "engine_confirmed" };
+  | { type: "engine_confirmed" }
+  /**
+   * Engine role only: request `requestId` (an input command) started
+   * (`waiting:true`) or stopped (`false`) waiting for the user to let go of
+   * the page. While it waits, the daemon's per-call deadline ends it with the
+   * user-held error and sends `cancel_user_wait` so it never acts late.
+   */
+  | { type: "user_hold"; requestId: string; waiting: boolean };
+
+/**
+ * Daemon → extension, no reply: the call `requestId` is over (its deadline
+ * passed while it waited for the user); end that wait without acting. Sent
+ * only after the extension reported `user_hold` for it, so older extensions
+ * never receive it.
+ */
+export interface ExtCancelUserWait {
+  command: { kind: "cancel_user_wait"; requestId: string };
+}
 
 export type ExtMessage = ExtResponse | ExtEvent;
 
@@ -758,8 +781,12 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *       unconfirmed; unknown extension messages journalled; not_agent_page
  *       refusals name the global tab id. Wire-additive: a v3 daemon serves
  *       older bridges and extensions unchanged.
+ *   4 — engine input that waits for the user to let go (`user_hold`): the
+ *       per-call deadline then fails with the user-held error and cancels the
+ *       extension's wait (`cancel_user_wait`) so the input never lands after
+ *       the call has failed. Wire-additive.
  */
-export const DAEMON_PROTOCOL_VERSION = 3;
+export const DAEMON_PROTOCOL_VERSION = 4;
 
 /** A browser a tab can live in. */
 export type BrowserKind = "chrome" | "engine";

@@ -33,7 +33,7 @@ Responses may carry an 'environment' field when the browser acted around your co
  * identity (BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — a standalone install
  * never mentions a browser it cannot reach.
  */
-export const HOST_BROWSER_INSTRUCTIONS = `Two browsers: "chrome" (the user's own Chrome) and "engine" (a browser run by the host application that embeds this server; its pages are shared with the user through the host's viewer). Tab results carry \`browser\`; browser_list_tabs lists both unless narrowed; browser_open_tab picks one with \`browser\` (default auto: chrome when connected; show:true prefers the engine browser). In the engine browser, environment.userActed:true means the user used the page since your last snapshot — re-snapshot before reusing refs.`;
+export const HOST_BROWSER_INSTRUCTIONS = `Two browsers: "chrome" (the user's own Chrome) and "engine" (a browser run by the host application that embeds this server; its pages are shared with the user through the host's viewer). Tab results carry \`browser\`; browser_list_tabs lists both unless narrowed; browser_open_tab picks one with \`browser\` (default auto: chrome when connected; show:true prefers the engine browser). In the engine browser, environment.userActed:true means the user used the page since your last snapshot — re-snapshot before reusing refs. You are never refused because the user is using a page; an input action waits while the user holds a key, mouse button or touch there and proceeds on release (environment.waitedForUserMs says how long).`;
 
 export function serverInstructions(hasHostBrowser: boolean): string {
   return hasHostBrowser

@@ -315,12 +315,24 @@ export class DaemonClient {
     // userActed is sticky across the hops of one tool call: the action hop
     // reports it and the auto-snapshot hop that follows must not erase it.
     const userActed = Boolean(prior?.userActed || env?.userActed);
-    if (!events.length && !env?.fileChooser && !env?.attachBlocked && !userActed) {
+    // Waits for the user to let go add up across the hops of one tool call.
+    const waits = [prior?.waitedForUserMs, env?.waitedForUserMs].filter(
+      (n): n is number => typeof n === "number",
+    );
+    const waitedForUserMs = waits.length ? waits.reduce((a, b) => a + b, 0) : undefined;
+    if (
+      !events.length &&
+      !env?.fileChooser &&
+      !env?.attachBlocked &&
+      !userActed &&
+      waitedForUserMs === undefined
+    ) {
       this.pendingEnv.delete(tabId);
       return;
     }
     this.pendingEnv.set(tabId, {
       ...(userActed ? { userActed: true } : {}),
+      ...(waitedForUserMs !== undefined ? { waitedForUserMs } : {}),
       ...(events.length ? { events } : {}),
       ...(env?.fileChooser ? { fileChooser: env.fileChooser } : {}),
       ...(env?.attachBlocked ? { attachBlocked: env.attachBlocked } : {}),

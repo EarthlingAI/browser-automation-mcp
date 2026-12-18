@@ -28,6 +28,35 @@
 export const ENGINE_UNCONFIRMED = "engine_unconfirmed";
 export const NOT_AGENT_PAGE = "not_agent_page";
 export const NOT_AGENT_ORIGIN = "not_agent_origin";
+/** A wait on the user's held input was ended by the call's deadline (daemon cancel). */
+export const USER_HELD = "user_held";
+
+// Command kinds that dispatch input to the page or move it. On an engine page
+// where the user holds a key, mouse button or touch, these wait for the
+// release; everything else (snapshot, evaluate, lists, network, cookies,
+// fetch, console, waits, clipboard read) never waits.
+const INPUT_KINDS = new Set([
+  "navigate",
+  "navigate_back",
+  "click",
+  "click_xy",
+  "draw",
+  "type",
+  "select_option",
+  "hover",
+  "scroll",
+  "upload",
+  "press_key",
+  "drag",
+  "drop",
+]);
+
+/** Does this extension command dispatch input to the page or move it? */
+export function dispatchesInput(command) {
+  if (!command || typeof command.kind !== "string") return false;
+  if (command.kind === "clipboard") return command.op === "write";
+  return INPUT_KINDS.has(command.kind);
+}
 
 /** An Error carrying a machine-readable refusal code (sent as `code`). */
 export function guardError(code, message) {
@@ -164,6 +193,7 @@ export function createRelayDiagnostics({ max = 5, now = () => Date.now(), realm 
  * @param {number} [deps.retryMs=500]
  * @param {Function} [deps.setTimer]    setTimeout-compatible.
  * @param {Function} [deps.clearTimer]  clearTimeout-compatible.
+ * @param {() => number} [deps.now]     Clock for waitedForUserMs.
  */
 export function createEngineGuard({
   role,
@@ -173,12 +203,19 @@ export function createEngineGuard({
   retryMs = 500,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
+  now = () => Date.now(),
 }) {
   const active = !!role && role.role === "engine";
   let state = active ? "unconfirmed" : "off";
   let reason = "the host application has not been asked yet";
   let claimable = new Set(); // CDP targetIds
   let ownerInput = new Map(); // targetId → user input seq (from the host's viewer)
+  // targetIds where the user holds a key, mouse button or touch NOW. State,
+  // not events: replaced whole from every payload, so a missed push is caught
+  // up by the next one and no waiter can hang on a release already reported.
+  let ownerHeld = new Set();
+  // Input commands waiting for the user to let go: {tabId, requestId, started, resolve, reject}.
+  const holdWaiters = new Set();
   let tabToTarget = new Map(); // tabId → targetId (page targets)
   let allowedTabs = new Set(); // tabIds whose target is claimable
   let retryTimer = null;
@@ -191,6 +228,14 @@ export function createEngineGuard({
   // the flipped state) skip them for good while isConfirmed() was already
   // true — the daemon then never heard `engine_confirmed`.
   let confirmHooksRan = false;
+  // Payload order: the host stamps every payload (fetched or pushed) with its
+  // browser `launch` and a `seq` that only grows within it. Payloads carry no
+  // order otherwise, so a fetch answer that arrives after a newer push must
+  // not undo it. null = nothing ordered applied yet.
+  let lastLaunch = null;
+  let lastSeq = null;
+  // Change hooks run one diff at a time, in swap order.
+  let hookChain = Promise.resolve();
   const changeHooks = [];
   const confirmHooks = [];
 
@@ -199,6 +244,7 @@ export function createEngineGuard({
   const RECENT_MAX = 5;
   const diag = {
     applies: { fetch: 0, push: 0 },
+    staleSkipped: 0,
     applyFailures: 0,
     remapFailures: 0,
     confirmHookRuns: 0,
@@ -279,6 +325,25 @@ export function createEngineGuard({
     };
   }
 
+  /**
+   * The ONE place `allowedTabs` changes. Every swap reports its own diff to
+   * the change hooks (queued, in order), so a revocation or adoption that a
+   * re-map from assertTab / tabOfTarget absorbs is never lost.
+   */
+  function swapAllowed(after) {
+    const before = allowedTabs;
+    allowedTabs = after;
+    const diff = {
+      added: [...after].filter((t) => !before.has(t)),
+      removed: [...before].filter((t) => !after.has(t)),
+    };
+    if (!diff.added.length && !diff.removed.length) return { diff, reported: hookChain };
+    hookChain = hookChain.then(async () => {
+      for (const fn of changeHooks) await safe(fn, diff, "hook:change");
+    });
+    return { diff, reported: hookChain };
+  }
+
   async function remap() {
     let targets;
     try {
@@ -292,15 +357,23 @@ export function createEngineGuard({
     for (const t of targets ?? []) {
       if (t.type === "page" && t.tabId != null) nextTabToTarget.set(t.tabId, t.id);
     }
-    const before = allowedTabs;
     const after = new Set();
     for (const [tabId, tid] of nextTabToTarget) if (claimable.has(tid)) after.add(tabId);
     tabToTarget = nextTabToTarget;
-    allowedTabs = after;
-    return {
-      added: [...after].filter((t) => !before.has(t)),
-      removed: [...before].filter((t) => !after.has(t)),
-    };
+    const { diff, reported } = swapAllowed(after);
+    settleHoldWaiters();
+    return { diff, reported };
+  }
+
+  /** Is this payload older than the newest applied one (same launch, lower seq)? */
+  function isStale(payload) {
+    const seq = payload?.seq;
+    if (!Number.isInteger(seq)) return false; // a host that sends no order
+    const launch = typeof payload?.launch === "string" ? payload.launch : null;
+    if (lastSeq != null && launch === lastLaunch && seq <= lastSeq) return true;
+    lastLaunch = launch;
+    lastSeq = seq;
+    return false;
   }
 
   async function apply(payload, source) {
@@ -315,6 +388,13 @@ export function createEngineGuard({
   }
 
   async function applyInner(payload, source) {
+    // Checked and recorded synchronously, before any await, so concurrent
+    // applies are ordered by their payloads, not by which finishes first.
+    // An equal seq is the same state: ignored.
+    if (isStale(payload)) {
+      diag.staleSkipped++;
+      return { state, size: claimable.size, stale: true, added: [], removed: [] };
+    }
     const targets = Array.isArray(payload?.targets) ? payload.targets : [];
     claimable = new Set(targets.filter((t) => typeof t === "string"));
     const oi = payload?.owner_input && typeof payload.owner_input === "object" ? payload.owner_input : {};
@@ -323,15 +403,22 @@ export function createEngineGuard({
       if (Number.isFinite(seq)) nextOwner.set(tid, seq);
     }
     ownerInput = nextOwner;
+    const held = Array.isArray(payload?.owner_held) ? payload.owner_held : [];
+    ownerHeld = new Set(held.filter((t) => typeof t === "string"));
     state = "confirmed";
     reason = "";
     if (confirmedAt == null) confirmedAt = Date.now();
+    // A revocation is known from the set and the mapping already held: drop
+    // and report it now, not after a re-map that may be slow or never come.
+    const kept = new Set([...allowedTabs].filter((t) => claimable.has(tabToTarget.get(t))));
+    const revoked = swapAllowed(kept);
+    settleHoldWaiters();
     // The set is known whatever the tab mapping does: a failed remap leaves
     // the old mapping (assertTab re-maps on a miss) and never holds back the
     // confirm hooks.
-    let diff = { added: [], removed: [] };
+    let mapped = { diff: { added: [], removed: [] }, reported: hookChain };
     try {
-      diff = await remap();
+      mapped = await remap();
     } catch {
       /* counted in remap() */
     }
@@ -340,9 +427,13 @@ export function createEngineGuard({
       diag.confirmHookRuns++;
       for (const fn of confirmHooks) await safe(fn, source, "hook:confirm");
     }
-    if (diff.added.length || diff.removed.length)
-      for (const fn of changeHooks) await safe(fn, diff, "hook:change");
-    return { state, size: claimable.size, ...diff };
+    await mapped.reported;
+    return {
+      state,
+      size: claimable.size,
+      added: mapped.diff.added,
+      removed: [...revoked.diff.removed, ...mapped.diff.removed],
+    };
   }
 
   async function safe(fn, arg, where) {
@@ -370,9 +461,71 @@ export function createEngineGuard({
       if (state !== "confirmed") {
         reason = `the host application is not reachable: ${e?.message ?? e}`;
         retryTimer = setTimer(() => refresh(), retryMs); // refresh never rejects
+      } else {
+        // Confirmed, but the host no longer answers: the held set can no
+        // longer be trusted to report a release.
+        abortHoldWaits(`the host application is not reachable: ${e?.message ?? e}`);
       }
       return undefined;
     }
+  }
+
+  // ─── waiting on the user's held input ─────────────────────────────
+
+  function userHolding(tabId) {
+    const targetId = tabToTarget.get(tabId);
+    return targetId != null && ownerHeld.has(targetId);
+  }
+
+  function endHoldWaiter(w, err) {
+    if (!holdWaiters.delete(w)) return;
+    if (err) w.reject(err);
+    else w.resolve(Math.max(0, Math.round(now() - w.started)));
+  }
+
+  /** After every payload: a tab that left the set ends its waiter; a released one proceeds. */
+  function settleHoldWaiters() {
+    for (const w of [...holdWaiters]) {
+      if (!isAllowed(w.tabId)) endHoldWaiter(w, notAgentPageError(w.tabId));
+      else if (!userHolding(w.tabId)) endHoldWaiter(w);
+    }
+  }
+
+  /**
+   * Resolve once the user is not holding input on this tab: at once (null) when
+   * not held, else with the ms waited when a later payload no longer lists it.
+   * No timer and no polling — only a payload, a tab leaving the set, losing
+   * the feed or a cancel (the call's deadline) ends the wait. `onWait` runs
+   * once, synchronously, when the wait begins.
+   * @param {number} tabId
+   * @param {{requestId?: string, onWait?: () => void}} [opts]
+   * @returns {Promise<number|null>}
+   */
+  function waitForUserRelease(tabId, { requestId, onWait } = {}) {
+    if (!active || tabId == null || !userHolding(tabId)) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      holdWaiters.add({ tabId, requestId, started: now(), resolve, reject });
+      onWait?.();
+    });
+  }
+
+  /** The feed that reports the held set is gone: end every waiter without acting. */
+  function abortHoldWaits(why) {
+    for (const w of [...holdWaiters])
+      endHoldWaiter(
+        w,
+        guardError(
+          ENGINE_UNCONFIRMED,
+          `Refused input on tab ${w.tabId}: lost the feed that reports when the user lets go of the page (${why}), so nothing was done. Retry in a moment; if this keeps happening the host application may be down — ask the user to check it.`,
+        ),
+      );
+  }
+
+  /** The call's deadline passed while waiting: end that waiter without acting. */
+  function cancelHoldWait(requestId) {
+    for (const w of [...holdWaiters])
+      if (w.requestId === requestId)
+        endHoldWaiter(w, guardError(USER_HELD, "the call's deadline passed while the user held input; nothing was done"));
   }
 
   function assertConfirmed(what) {
@@ -474,7 +627,12 @@ export function createEngineGuard({
     forgetTab: (tabId) => {
       allowedTabs.delete(tabId);
       tabToTarget.delete(tabId);
+      for (const w of [...holdWaiters]) if (w.tabId === tabId) endHoldWaiter(w, notAgentPageError(tabId));
     },
+    userHolding: (tabId) => active && userHolding(tabId),
+    waitForUserRelease,
+    abortHoldWaits,
+    cancelHoldWait,
     tabOfTarget,
     wrapChromeApis,
     onChange: (fn) => changeHooks.push(fn),
@@ -490,8 +648,10 @@ export function createEngineGuard({
       allowedTargets: Object.fromEntries([...allowedTabs].slice(0, 20).map((t) => [t, tabToTarget.get(t) ?? null])),
       fetchAttempts,
       confirmedAt,
+      ...(lastSeq != null ? { launch: lastLaunch, seq: lastSeq } : {}),
       diagnostics: {
         applies: { ...diag.applies },
+        staleSkipped: diag.staleSkipped,
         applyFailures: diag.applyFailures,
         remapFailures: diag.remapFailures,
         confirmHookRuns: diag.confirmHookRuns,

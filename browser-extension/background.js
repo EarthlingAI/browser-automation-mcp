@@ -31,6 +31,7 @@ import {
   createEngineGuard,
   createPopupTracker,
   createRelayDiagnostics,
+  dispatchesInput,
   guardError,
   NOT_AGENT_ORIGIN,
 } from "./engine-guard.js";
@@ -194,6 +195,9 @@ function connect() {
     // re-runs leaseAttach via the daemon's indicator rebroadcast, cancelling
     // the timer; a daemon that stays dead lets the infobar clear itself.
     for (const tabId of attached) armOrphanDetach(tabId);
+    // Engine role: input waiting for the user to let go ends here without
+    // acting — its call can no longer be answered or cancelled on this socket.
+    if (ENGINE_ROLE) guard.abortHoldWaits("the connection to the automation server closed");
     scheduleReconnect();
   });
   sock.addEventListener("error", () => {
@@ -297,15 +301,21 @@ async function handleMessage(raw) {
     return;
   }
   if (!req || !req.command) return;
+  // The daemon's per-call deadline passed while this call waited for the user
+  // to let go: end that wait without acting (no reply — the call is over).
+  if (req.command.kind === "cancel_user_wait") {
+    guard.cancelHoldWait(req.command.requestId);
+    return;
+  }
   // Env is stamped on BOTH outcomes at this single choke point — a FAILED
   // command is exactly when the env matters most (an evaluate that failed
   // because the attach is blocked carries the blocked state + culprit).
   try {
     const result = await dispatch(req);
-    const env = withUserActed(req.tabId, drainEnv(req.tabId));
+    const env = withWaited(req, withUserActed(req.tabId, drainEnv(req.tabId)));
     send({ id: req.id, ok: true, result, ...(env ? { env } : {}) });
   } catch (err) {
-    const env = withUserActed(req.tabId, drainEnv(req.tabId));
+    const env = withWaited(req, withUserActed(req.tabId, drainEnv(req.tabId)));
     send({
       id: req.id,
       ok: false,
@@ -336,6 +346,12 @@ function withUserActed(tabId, env) {
   const seen = userSeen.get(tabId);
   if (seen === undefined || guard.ownerSeq(tabId) <= seen) return env;
   return { ...(env ?? {}), userActed: true };
+}
+
+/** A call whose input waited for the user to let go carries `waitedForUserMs`. */
+function withWaited(req, env) {
+  if (typeof req.waitedForUserMs !== "number") return env;
+  return { ...(env ?? {}), waitedForUserMs: req.waitedForUserMs };
 }
 
 // ─── engine gate (engine role) ──────────────────────────────────────
@@ -489,6 +505,27 @@ async function dispatch(req) {
   const c = req.command;
   const tabId = req.tabId;
   if (ENGINE_ROLE) await engineGate(req);
+  // Engine role: the user and the agent share the page. Input (and anything
+  // that moves the page) waits while the user HOLDS a key, mouse button or
+  // touch there — the host's `owner_held` — and proceeds on release. Never a
+  // refusal and never a timer: only a payload, the tab leaving the set, the
+  // relay closing or the daemon's per-call deadline (cancel_user_wait) ends
+  // the wait. The daemon is told while we wait so that deadline can say why.
+  if (ENGINE_ROLE && tabId != null && dispatchesInput(c)) {
+    let holding = false;
+    try {
+      const waited = await guard.waitForUserRelease(tabId, {
+        requestId: req.id,
+        onWait: () => {
+          holding = true;
+          send({ type: "user_hold", requestId: req.id, waiting: true });
+        },
+      });
+      if (waited != null) req.waitedForUserMs = waited;
+    } finally {
+      if (holding) send({ type: "user_hold", requestId: req.id, waiting: false });
+    }
+  }
   if (c.kind === "indicator_state") return applyIndicatorState(tabId, c.state);
   // A tree snapshot is the agent re-reading the page: user activity up to
   // now is accounted for.

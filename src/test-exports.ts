@@ -49,7 +49,7 @@ export { VISUAL_CONSTANTS } from "./bridge/tools/visual";
 export { computeDrawStroke } from "./bridge/tools/containment";
 export { runUnifiedCapture, type CaptureOpts, type CaptureResult } from "./bridge/tools/capture";
 export { BUILD_STAMP, SERVER_INSTRUCTIONS, serverInstructions } from "./bridge/meta";
-export { inferExtTimeout } from "./daemon/timeouts";
+export { inferExtTimeout, extTimeoutError, USER_HELD_MESSAGE } from "./daemon/timeouts";
 export {
   BrowserIndex,
   TAB_ID_STRIDE,
