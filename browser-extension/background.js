@@ -616,6 +616,7 @@ async function dispatch(req) {
   try {
     if (ACTION_KINDS.has(c.kind)) {
       const out = await runWithSettle(req, () => dispatchInner(req));
+      if (c.shared?.viewed) await settleSharedFocus(tabId);
       return c.shared ? await checkTextTaken(tabId, c, out) : out;
     }
     return await dispatchInner(req);
@@ -654,6 +655,20 @@ const SHARED_FOCUS_KINDS = new Set([
   "drop",
   "clipboard",
 ]);
+
+/**
+ * After an action's settle on a viewed page: a page that moved focus by
+ * itself after the restore (an editor putting its selection back when its
+ * update commits) gets the user's focus put back once more.
+ */
+async function settleSharedFocus(tabId) {
+  try {
+    await runHelper(tabId, "shared_settled", {});
+  } catch (e) {
+    // The page navigated or closed after the action: its state went with it.
+    console.error(`[browser-bg] shared_settled on tab ${tabId}:`, e?.message ?? e);
+  }
+}
 
 /**
  * After a typed action and its settle: where the user's focus was put back
@@ -762,15 +777,45 @@ async function runWithSettle(req, exec) {
 async function watchSettle(tabId, opts) {
   const timeout = opts.timeout ?? 1500;
   if (opts.mode === "dom") {
-    return watchDomSettle(tabId, timeout);
+    return raceDocumentGone(tabId, watchDomSettle(tabId, timeout));
   }
   if (opts.mode === "network") {
     return watchNetworkSettle(tabId, timeout);
   }
   if (opts.mode === "selector" && opts.selector) {
-    return watchSelectorSettle(tabId, opts.selector, timeout);
+    return raceDocumentGone(
+      tabId,
+      watchSelectorSettle(tabId, opts.selector, timeout),
+    );
   }
   return null;
+}
+
+/**
+ * A page-side settle watcher is a promise inside the document the action ran
+ * in. When the action navigates the tab (a link click), that document is
+ * discarded and Chrome never settles the executeScript promise, so the action
+ * would hang until the daemon's watchdog. The top frame committing a new
+ * document, or the tab closing, is itself the page settling.
+ */
+function raceDocumentGone(tabId, watcher) {
+  const t0 = Date.now();
+  let stop = () => {};
+  const gone = new Promise((resolve) => {
+    const onCommitted = (d) => {
+      if (d.tabId === tabId && d.frameId === 0) resolve("navigation");
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) resolve("closed");
+    };
+    chrome.webNavigation.onCommitted.addListener(onCommitted);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    stop = () => {
+      chrome.webNavigation.onCommitted.removeListener(onCommitted);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+    };
+  }).then((via) => ({ via, elapsedMs: Date.now() - t0 }));
+  return Promise.race([watcher, gone]).finally(() => stop());
 }
 
 async function watchDomSettle(tabId, timeout) {

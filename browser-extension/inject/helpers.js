@@ -19,7 +19,7 @@
   // loaded — preserves the in-page ref maps so refs stay stable and resolvable
   // across an action sequence. Bump the integer when changing the in-page
   // contract (new act kind, return-shape change, ref-identity scheme).
-  const HELPERS_VERSION = 15;
+  const HELPERS_VERSION = 16;
   if (globalThis.__mcpHelpersVersion === HELPERS_VERSION) return;
   globalThis.__mcpHelpersVersion = HELPERS_VERSION;
   globalThis.__mcpHelpersLoaded = true;
@@ -496,6 +496,11 @@
   //     key, moves focus to the virtual focus), the background dispatches CDP
   //     input, `shared_end` restores. A key the user presses inside that
   //     window can land in the agent's field; that is accepted and documented.
+  //   - a page may move focus itself after the restore, from its own later
+  //     task (Lexical puts the DOM selection back in its editor when its
+  //     update commits): `shared_settled`, run by the background after the
+  //     settle, restores once more unless the user pressed a key or pointer
+  //     since (their own move stands).
   // Transitions: `viewed` is read once by the background at action start (a
   // view opening mid-action changes nothing for that action); a saved focus is
   // always restored at the end even if the view closed meanwhile (`shared_end`
@@ -610,8 +615,14 @@
     return s;
   }
 
+  // The last restore, for `shared_settled`: {saved, gen} with gen the
+  // userEventGen at the time.
+  let lastRestore = null;
+  let userEventGen = 0; // advanced by each trusted user pointer/key event
+
   function restoreFocus(s) {
     if (!s || !s.el || !s.el.isConnected) return;
+    lastRestore = { saved: s, gen: userEventGen };
     try {
       s.el.focus({ preventScroll: true });
     } catch {
@@ -666,6 +677,7 @@
   // the user's again. Focus events are not used: an el.focus() is trusted too.
   function onUserPointerOrKey(e) {
     if (!e.isTrusted || syncActing || inBracket) return;
+    userEventGen++;
     let node = (e.composedPath && e.composedPath()[0]) || e.target;
     if (node && node.nodeType !== 1) node = node.parentElement;
     const doc = node && node.ownerDocument;
@@ -713,6 +725,21 @@
       return { refuse: "user_typing_here" };
     if (!append && typedSinceSnapshot(el)) return { refuse: "user_text_unseen" };
     return null;
+  }
+
+  /**
+   * After the settle of an action that restored the user's focus: if the
+   * page has since moved focus off it by itself (no user pointer or key in
+   * between), put it back once more.
+   */
+  function actSharedSettled() {
+    const r = lastRestore;
+    lastRestore = null;
+    if (!r || r.gen !== userEventGen || !r.saved.el.isConnected) return { reRestored: false };
+    if (deepActive(document).el === r.saved.el) return { reRestored: false };
+    restoreFocus(r.saved);
+    lastRestore = null;
+    return { reRestored: true };
   }
 
   /**
@@ -878,6 +905,18 @@
     if (hasValue) {
       el.value = (opts.append ? el.value : "") + opts.text;
     } else {
+      // An append goes at the end: focusing an editor (Lexical) puts its own
+      // remembered selection back, which may be anywhere in the text.
+      if (opts.append) {
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch {}
+      }
       // For contenteditable, use insertText execCommand when available so frameworks (React, Lexical)
       // see real beforeinput/input events with proper InputEvent.data. Falls back to textContent.
       const ok = document.execCommand?.("insertText", false, opts.text);
@@ -1356,6 +1395,8 @@
         return actSharedBegin(opts);
       case "shared_end":
         return actSharedEnd();
+      case "shared_settled":
+        return actSharedSettled();
       case "user_focus":
         return actUserFocus();
       case "read_text":

@@ -338,3 +338,41 @@ test("a Tab from the user ends the claim too; the agent's own trusted input insi
   p.act("type", { ref: p.refs.B, text: "b", ...VIEWED });
   assert.equal(p.doc.activeElement, p.C);
 });
+
+test("settled: a page that moves focus by itself after the restore gets the user's focus back once more", () => {
+  const p = makePage();
+  p.userFocuses(p.A, 1);
+  p.A.value = "ab";
+  p.act("type", { ref: p.refs.B, text: "x", ...VIEWED });
+  assert.equal(p.doc.activeElement, p.A);
+  p.B.focus(); // the page's own later task (an editor's selection commit)
+  assert.deepEqual(p.act("shared_settled", {}), { reRestored: true });
+  assert.equal(p.doc.activeElement, p.A);
+  assert.equal(p.A.selectionStart, 1);
+  // Once only: a second settle has nothing to restore.
+  p.B.focus();
+  assert.deepEqual(p.act("shared_settled", {}), { reRestored: false });
+});
+
+test("settled: a user pointer or key since the restore stands; an unmoved focus is left alone", () => {
+  const p = makePage();
+  p.userFocuses(p.A);
+  p.act("type", { ref: p.refs.B, text: "x", ...VIEWED });
+  assert.deepEqual(p.act("shared_settled", {}), { reRestored: false });
+  p.act("type", { ref: p.refs.B, text: "y", append: true, ...VIEWED });
+  p.fire("pointerdown", p.C);
+  p.C.focus(); // the user clicked C
+  assert.deepEqual(p.act("shared_settled", {}), { reRestored: false });
+  assert.equal(p.doc.activeElement, p.C);
+});
+
+test("settled: also after a trusted action's shared_end", () => {
+  const p = makePage();
+  p.userFocuses(p.A);
+  p.act("focus_ref", { ref: p.refs.B, append: false, ...VIEWED });
+  p.trustedInsert(p.B, "hi");
+  p.act("shared_end", { ref: p.refs.B });
+  p.B.focus();
+  assert.deepEqual(p.act("shared_settled", {}), { reRestored: true });
+  assert.equal(p.doc.activeElement, p.A);
+});
