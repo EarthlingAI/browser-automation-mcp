@@ -262,17 +262,9 @@ export class DaemonClient {
         sent = false;
         return await attempt();
       }
-      // Narrow extension-not-connected retry: the extension service worker
-      // sleeps aggressively and the first call after a long idle window can
-      // race the reconnect. One ~500ms retry recovers transparently; if the
-      // retry also fails, propagate the error with the recovery hint intact.
-      // MV3 SW cold-wake is empirically ~300-400ms — 500ms leaves headroom
-      // without making the warm-path noticeably slower. The daemon refuses
-      // before forwarding anything, so this resend never runs a call twice.
-      if (this.isExtensionDisconnect(err)) {
-        await new Promise((r) => setTimeout(r, 500));
-        return await this.sendOnce(req);
-      }
+      // No resend on "extension not connected": the daemon itself waits for
+      // a browser that just dropped to reconnect (its next connection is the
+      // signal), bounded by the call's deadline (daemon/server.ts sendExt).
       throw err;
     }
   }
@@ -323,14 +315,6 @@ export class DaemonClient {
       limitMs: this.opts.wakeLimitMs,
       awaitReady: (timeoutMs) => this.sendOnce({ type: "await_engine", timeoutMs }),
     });
-  }
-
-  private isExtensionDisconnect(err: unknown): boolean {
-    if (!err || typeof err !== "object") return false;
-    const kind = (err as { kind?: string }).kind;
-    if (kind === "extension_disconnected") return true;
-    const msg = (err as { message?: string }).message ?? "";
-    return msg === "extension not connected";
   }
 
   /**

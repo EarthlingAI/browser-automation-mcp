@@ -12,6 +12,7 @@ import { startDaemon } from "./daemon/server";
 import { ensureDaemon, replaceDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
 import { startBridge } from "./bridge/mcp";
 import { parseWakeUrl } from "./bridge/wake";
+import { parseDefaultBrowser } from "./bridge/meta";
 
 /**
  * Resolution order:
@@ -58,11 +59,15 @@ async function main(): Promise<void> {
   const agentIdx = args.indexOf("--agent");
   const agentLabel = agentIdx >= 0 ? args[agentIdx + 1] : undefined;
 
-  const scriptPath = process.argv[1]!;
-  const endpoint = await ensureDaemon(runtimeDir, scriptPath);
   // BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID unlocks this bridge's own engine browser
   // (`engine:<hostBrowserId>`); absent, the bridge reaches the user's Chrome only.
   const hostBrowserId = process.env.BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID?.trim() || undefined;
+  // BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER: where a call that names no browser
+  // goes. An invalid value stops the bridge here, before anything starts.
+  const defaultBrowser = parseDefaultBrowser(process.env.BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER, hostBrowserId);
+
+  const scriptPath = process.argv[1]!;
+  const endpoint = await ensureDaemon(runtimeDir, scriptPath);
   // BROWSER_AUTOMATION_MCP_HOST_WAKE_URL: the host's route that starts its
   // browser on demand (bridge/wake.ts). Only meaningful with a host browser id.
   const hostWakeUrl = hostBrowserId ? parseWakeUrl(process.env.BROWSER_AUTOMATION_MCP_HOST_WAKE_URL) : undefined;
@@ -71,6 +76,7 @@ async function main(): Promise<void> {
     endpoint,
     hostBrowserId,
     hostWakeUrl,
+    defaultBrowser,
     ensureDaemonFn: () => ensureDaemon(runtimeDir, scriptPath),
     replaceDaemonFn: (old, requestShutdown) =>
       replaceDaemon(runtimeDir, scriptPath, old, requestShutdown),

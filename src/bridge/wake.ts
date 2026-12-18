@@ -76,50 +76,45 @@ export interface WakeOptions {
   limitMs?: number;
 }
 
-const inFlight = new Map<string, Promise<void>>();
-
 /**
- * Start the host browser (unless `alreadyRunning`) and wait until it can
- * serve; one wake-or-wait per host browser id at a time — a caller arriving
- * meanwhile joins it.
+ * The one wake POST per host browser id in flight, shared by every caller
+ * that needs it meanwhile. It has no deadline of its own: each caller races
+ * it against its own; when the last caller has given up, it is aborted.
  */
-export function wakeHostBrowser(opts: WakeOptions): Promise<void> {
-  const prior = inFlight.get(opts.hostBrowserId);
-  if (prior) return prior;
-  const p = runWake(opts).finally(() => inFlight.delete(opts.hostBrowserId));
-  inFlight.set(opts.hostBrowserId, p);
-  return p;
+interface SharedStart {
+  done: Promise<void>;
+  callers: number;
+  abort: AbortController;
 }
+const inFlight = new Map<string, SharedStart>();
 
 const CHECK_HOST = "ask the user to check the host application";
 
-async function runWake(opts: WakeOptions): Promise<void> {
+/**
+ * Start the host browser (unless `alreadyRunning`) and wait until it can
+ * serve. Callers share one wake POST per host browser id: a caller arriving
+ * while it is in flight joins it rather than POSTing again. Each caller has
+ * its own deadline, `limitMs` from when it called, covering its share of the
+ * start and its own wait for the browser to become ready, and a failure
+ * message that names its own wait (and says when it joined a start already
+ * in progress).
+ */
+export async function wakeHostBrowser(opts: WakeOptions): Promise<void> {
   const limitMs = opts.limitMs ?? HOST_BROWSER_START_LIMIT_MS;
   const deadline = Date.now() + limitMs;
   const secs = Math.round(limitMs / 1000);
   const retry = `retry the call; if it keeps failing, ${CHECK_HOST}`;
+  const joined = !opts.alreadyRunning && inFlight.has(opts.hostBrowserId);
+  const of = joined ? " of this call, which joined a start already in progress" : "";
   // Each failure names the phase it stopped in: the host never answered the
   // start, or the browser runs but its extension never connected and confirmed.
   const notStarted = () =>
-    new Error(`the host application's browser did not start within ${secs}s — ${retry}`);
+    new Error(`the host application's browser did not start within ${secs}s${of} — ${retry}`);
   const notReady = (running: string) =>
     new Error(
-      `the host application's browser ${running} but did not connect and become ready within ${secs}s — ${retry}`,
+      `the host application's browser ${running} but did not connect and become ready within ${secs}s${of} — ${retry}`,
     );
-  if (!opts.alreadyRunning) {
-    let res: Response;
-    try {
-      res = await fetch(opts.url, { method: "POST", signal: AbortSignal.timeout(limitMs) });
-    } catch (e: any) {
-      if (e?.name === "TimeoutError" || e?.name === "AbortError") throw notStarted();
-      throw new Error(
-        `could not reach the host application to start its browser (${e?.cause?.code ?? e?.message ?? e}); ${CHECK_HOST}`,
-      );
-    }
-    if (!res.ok) throw await refusal(res);
-    // Drain the body so the connection is released; its content is not needed.
-    await res.text().catch(() => "");
-  }
+  if (!opts.alreadyRunning) await joinStart(opts, limitMs, notStarted);
   const running = opts.alreadyRunning ? "is running" : "started";
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw notReady(running);
@@ -129,6 +124,57 @@ async function runWake(opts: WakeOptions): Promise<void> {
     if (e?.kind === "engine_wait_timeout") throw notReady(running);
     throw e;
   }
+}
+
+/** Share (or begin) the wake POST, giving up on it at this caller's own deadline. */
+async function joinStart(opts: WakeOptions, limitMs: number, notStarted: () => Error): Promise<void> {
+  let start = inFlight.get(opts.hostBrowserId);
+  if (!start) {
+    const abort = new AbortController();
+    const created: SharedStart = { done: Promise.resolve(), callers: 0, abort };
+    created.done = postWake(opts.url, abort.signal).finally(() => {
+      if (inFlight.get(opts.hostBrowserId) === created) inFlight.delete(opts.hostBrowserId);
+    });
+    // A start every caller gave up on still settles; nobody is left to read it.
+    created.done.catch(() => {});
+    inFlight.set(opts.hostBrowserId, created);
+    start = created;
+  }
+  const shared = start;
+  shared.callers++;
+  const mine = AbortSignal.timeout(limitMs);
+  let onTimeout: () => void = () => {};
+  const timedOut = new Promise<never>((_, reject) => {
+    onTimeout = () => reject(notStarted());
+    mine.addEventListener("abort", onTimeout, { once: true });
+  });
+  try {
+    await Promise.race([shared.done, timedOut]);
+  } catch (e: any) {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw notStarted();
+    throw e;
+  } finally {
+    mine.removeEventListener("abort", onTimeout);
+    timedOut.catch(() => {});
+    // The last caller to give up ends the POST nobody is waiting for.
+    if (--shared.callers === 0 && inFlight.get(opts.hostBrowserId) === shared) shared.abort.abort();
+  }
+}
+
+/** The wake POST itself; resolves once the host says its browser runs. */
+async function postWake(url: string, signal: AbortSignal): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(url, { method: "POST", signal });
+  } catch (e: any) {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw e;
+    throw new Error(
+      `could not reach the host application to start its browser (${e?.cause?.code ?? e?.message ?? e}); ${CHECK_HOST}`,
+    );
+  }
+  if (!res.ok) throw await refusal(res);
+  // Drain the body so the connection is released; its content is not needed.
+  await res.text().catch(() => "");
 }
 
 /** One plain error carrying the host's own message. */

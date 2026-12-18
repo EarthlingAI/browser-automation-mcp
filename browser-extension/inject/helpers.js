@@ -19,7 +19,7 @@
   // loaded — preserves the in-page ref maps so refs stay stable and resolvable
   // across an action sequence. Bump the integer when changing the in-page
   // contract (new act kind, return-shape change, ref-identity scheme).
-  const HELPERS_VERSION = 14;
+  const HELPERS_VERSION = 15;
   if (globalThis.__mcpHelpersVersion === HELPERS_VERSION) return;
   globalThis.__mcpHelpersVersion = HELPERS_VERSION;
   globalThis.__mcpHelpersLoaded = true;
@@ -428,6 +428,7 @@
       return;
     }
     frameLog.push({ url, descended: true });
+    watchDoc(doc); // a same-origin frame's typing is the user's too
     const body = doc.body;
     if (!body) return;
     const childOffset = {
@@ -473,7 +474,277 @@
     } catch {}
   }
 
-  globalThis.__mcpA11y = function () {
+  // ─── shared focus (HELPERS_VERSION 15) ────────────────────────────
+  //
+  // In the engine role the user may be watching a page and typing into it
+  // through the host's viewer; their keys go to the page's real focus. Action
+  // opts then carry `shared: {viewed}` (absent in the user's own Chrome, where
+  // none of this runs). On a viewed page an agent input action never moves
+  // where the user's typing goes and never overwrites text they typed:
+  //   - user focus = the deep activeElement (open shadow roots, same-origin
+  //     frames) when it is editable and is not the agent's virtual focus; a
+  //     focused cross-origin frame counts too (its content is opaque here,
+  //     and its own document keeps its caret, so focusing the frame back
+  //     restores it). Anything else = no user focus = act as before.
+  //   - virtual focus = per document, the element the agent's last input
+  //     action targeted or left focused; keys without a target go there while
+  //     the user's focus is elsewhere.
+  //   - synthetic actions save the user's focus and selection, act exactly as
+  //     on an unviewed page, and restore them — all in this one synchronous
+  //     task, so no user key can land in between.
+  //   - trusted actions span several tasks: `shared_begin` saves (and, for a
+  //     key, moves focus to the virtual focus), the background dispatches CDP
+  //     input, `shared_end` restores. A key the user presses inside that
+  //     window can land in the agent's field; that is accepted and documented.
+  // Transitions: `viewed` is read once by the background at action start (a
+  // view opening mid-action changes nothing for that action); a saved focus is
+  // always restored at the end even if the view closed meanwhile (`shared_end`
+  // does not look at `viewed`); navigation gives the page a new document and
+  // this isolated world with it, so all of this state starts empty.
+  //
+  // User typing is seen by capture listeners for trusted beforeinput/input
+  // outside an agent action: the field is stamped with a page-side generation;
+  // a snapshot advances the seen generation. A replace of a field stamped
+  // after the last snapshot is refused (`user_text_unseen`).
+
+  const NON_TEXT_INPUT =
+    /^(button|submit|reset|checkbox|radio|file|range|color|image|hidden)$/i;
+
+  function isEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+    if (el.tagName === "INPUT") return !NON_TEXT_INPUT.test(el.type || "text");
+    return !!el.isContentEditable;
+  }
+
+  /** The editing host of a node inside a contenteditable (else the element). */
+  function editingHost(el) {
+    let cur = el;
+    while (cur && cur.isContentEditable) {
+      const parent = cur.parentElement;
+      if (!parent || !parent.isContentEditable) return cur;
+      cur = parent;
+    }
+    return el;
+  }
+
+  /**
+   * The focused element, through open shadow roots and same-origin frames.
+   * `opaque` = focus is inside a cross-origin frame (the frame element).
+   */
+  function deepActive(doc) {
+    let el = doc.activeElement;
+    for (let i = 0; el && i < 32; i++) {
+      const inner = el.shadowRoot && el.shadowRoot.activeElement;
+      if (inner) {
+        el = inner;
+        continue;
+      }
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        let cd = null;
+        try {
+          cd = el.contentDocument;
+        } catch {}
+        if (!cd) return { el, opaque: true };
+        watchDoc(cd);
+        const a = cd.activeElement;
+        if (!a || a === cd.body || a === cd.documentElement) return { el: null };
+        el = a;
+        continue;
+      }
+      break;
+    }
+    return { el };
+  }
+
+  const virtualFocus = new WeakMap(); // Document → WeakRef<Element>
+  let lastVirtual = null; // WeakRef<Element>: the most recent, for keys
+
+  function live(ref) {
+    const el = ref && ref.deref();
+    return el && el.isConnected ? el : null;
+  }
+
+  function setVirtual(el) {
+    const doc = el && el.ownerDocument;
+    if (!doc || el === doc.body || el === doc.documentElement) return;
+    const ref = new WeakRef(el);
+    virtualFocus.set(doc, ref);
+    lastVirtual = ref;
+  }
+
+  /** The user's focus on this page now, or null (see the block comment). */
+  function userFocus() {
+    // A child frame's own realm: its activeElement means something only
+    // while the frame holds the page's focus.
+    if (window.top !== window) {
+      try {
+        if (!document.hasFocus()) return null;
+      } catch {}
+    }
+    const { el, opaque } = deepActive(document);
+    if (!el) return null;
+    if (opaque) return { el, opaque: true };
+    if (!isEditable(el)) return null;
+    const host = editingHost(el);
+    if (host === live(virtualFocus.get(host.ownerDocument))) return null;
+    return { el: host, opaque: false };
+  }
+
+  function saveFocus(uf) {
+    const el = uf.el;
+    const s = { el, opaque: uf.opaque };
+    if (uf.opaque) return s;
+    if (typeof el.value === "string" && el.tagName !== "SELECT") {
+      try {
+        s.start = el.selectionStart;
+        s.end = el.selectionEnd;
+        s.dir = el.selectionDirection;
+      } catch {} // input types without a selection (email, number)
+    } else if (el.isContentEditable) {
+      try {
+        const sel = el.ownerDocument.defaultView.getSelection();
+        if (sel && sel.rangeCount) s.range = sel.getRangeAt(0).cloneRange();
+      } catch {}
+    }
+    return s;
+  }
+
+  function restoreFocus(s) {
+    if (!s || !s.el || !s.el.isConnected) return;
+    try {
+      s.el.focus({ preventScroll: true });
+    } catch {
+      return;
+    }
+    if (s.start != null) {
+      try {
+        s.el.setSelectionRange(s.start, s.end, s.dir || "none");
+      } catch {}
+    } else if (s.range) {
+      try {
+        const sel = s.el.ownerDocument.defaultView.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(s.range);
+      } catch {}
+    }
+  }
+
+  let typedGen = 0; // advanced by each user input event
+  let seenGen = 0; // typedGen at the agent's last snapshot
+  const userTyped = new WeakMap(); // Element → typedGen of its last user input
+  const watchedDocs = new WeakSet();
+  let watching = false;
+  let syncActing = 0; // > 0 while an agent action runs synchronously
+  let agentTarget = null; // the field a multi-task trusted action types into
+  let pending = null; // {saved}: the user's focus a trusted action will restore
+  let beganOn = null; // the focused element when the trusted action began
+  // Between shared_begin and shared_end of ANY engine-role trusted action
+  // (viewed or not): trusted pointer/key events then are the agent's CDP input.
+  let inBracket = false;
+
+  function onUserInput(e) {
+    if (!e.isTrusted || syncActing) return;
+    let node = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (node && node.nodeType !== 1) node = node.parentElement;
+    if (!node) return;
+    const el = editingHost(node);
+    // The agent's own trusted insert, between shared_begin and shared_end.
+    if (
+      agentTarget &&
+      (el === agentTarget || agentTarget.contains(el) || el.contains(agentTarget))
+    )
+      return;
+    userTyped.set(el, ++typedGen);
+  }
+
+  // The user taking a field ends the agent's claim on it. A trusted pointer
+  // or key event outside an agent action (not mid-call, not inside a trusted
+  // bracket) is the user's: one that lands in the virtual focus (they clicked
+  // or typed into the agent's field), or a Tab (which may move their focus
+  // into it), clears that document's virtual focus, so the field counts as
+  // the user's again. Focus events are not used: an el.focus() is trusted too.
+  function onUserPointerOrKey(e) {
+    if (!e.isTrusted || syncActing || inBracket) return;
+    let node = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (node && node.nodeType !== 1) node = node.parentElement;
+    const doc = node && node.ownerDocument;
+    if (!doc) return;
+    const v = live(virtualFocus.get(doc));
+    if (!v) return;
+    if (e.type === "keydown" && e.key === "Tab") return clearVirtual(doc);
+    if (v === node || v.contains(node)) clearVirtual(doc);
+  }
+
+  function clearVirtual(doc) {
+    virtualFocus.delete(doc);
+    const last = live(lastVirtual);
+    if (!last || last.ownerDocument === doc) lastVirtual = null;
+  }
+
+  function watchDoc(doc) {
+    if (!watching || !doc || watchedDocs.has(doc)) return;
+    watchedDocs.add(doc);
+    try {
+      doc.addEventListener("beforeinput", onUserInput, true);
+      doc.addEventListener("input", onUserInput, true);
+      doc.addEventListener("pointerdown", onUserPointerOrKey, true);
+      doc.addEventListener("keydown", onUserPointerOrKey, true);
+    } catch {}
+  }
+
+  function startWatching() {
+    watching = true;
+    watchDoc(document);
+  }
+
+  function typedSinceSnapshot(el) {
+    const gen = userTyped.get(editingHost(el));
+    return gen != null && gen > seenGen;
+  }
+
+  function readText(el) {
+    return typeof el.value === "string" ? el.value : el.textContent || "";
+  }
+
+  /** A refusal for typing into `el`, given the user's focus `uf`, or null. */
+  function typingRefusal(el, uf, append) {
+    if (uf && !uf.opaque && uf.el === editingHost(el))
+      return { refuse: "user_typing_here" };
+    if (!append && typedSinceSnapshot(el)) return { refuse: "user_text_unseen" };
+    return null;
+  }
+
+  /**
+   * Run a synchronous action that does not itself focus a target (click,
+   * select, drag, drop, upload, clipboard read): the user's focus is put
+   * back if the action — or a handler it triggered synchronously — moved it.
+   */
+  function around(opts, fn) {
+    const shared = opts && opts.shared;
+    if (!shared) return fn();
+    startWatching();
+    const uf = shared.viewed ? userFocus() : null;
+    const saved = uf ? saveFocus(uf) : null;
+    const before = deepActive(document).el;
+    syncActing++;
+    try {
+      return fn();
+    } finally {
+      syncActing--;
+      // Only a focus the action moved is the agent's (never a field the user
+      // left focused, which would then stop counting as theirs).
+      const now = deepActive(document).el;
+      if (now && now !== before) setVirtual(now);
+      if (saved && now !== saved.el) restoreFocus(saved);
+    }
+  }
+
+  // The clipboard read runs in its own injected function; it borrows this.
+  globalThis.__mcpShared = { around };
+
+  globalThis.__mcpA11y = function (opts) {
+    if (opts && opts.shared) startWatching();
     // Refs are stable + non-evicting: do NOT reset nodeMap/counter here, or an
     // element would renumber every snapshot and refs from a prior snapshot
     // would stop resolving. Bound the reverse map's growth on long-lived SPAs
@@ -509,6 +780,9 @@
     // bakes into both the captured bitmap and the CSS viewport identically,
     // so it drops out of the scale formula whichever hop did the resize.
     root.cssViewport = { w: window.innerWidth, h: window.innerHeight };
+    // The agent has now seen every field's text up to here (the walk is one
+    // synchronous task, so no user input can land mid-walk).
+    if (opts && opts.shared) seenGen = typedGen;
     return root;
   };
 
@@ -543,55 +817,13 @@
     return { clicked: opts.ref };
   }
 
-  function actType(opts) {
-    const raw = findByRef(opts.ref);
-    if (!raw) return { error: `ref ${opts.ref} not found` };
-    let el = /** @type {HTMLElement & { value?: string }} */ (raw);
-    // If the ref points at a wrapper, walk into the first typable descendant (contenteditable
-    // div, <input>, or <textarea>). Common on framework-built editors (ChatGPT, Discord, etc.)
-    // where the snapshot's nearest interactive node is an outer container.
-    if (
-      !el.isContentEditable &&
-      !("value" in el && typeof el.value === "string")
-    ) {
-      const inner = el.querySelector?.(
-        '[contenteditable="true"], [contenteditable=""], textarea, input:not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox]):not([type=radio])',
-      );
-      if (inner) el = /** @type {HTMLElement & { value?: string }} */ (inner);
-    }
-    const hasValue = "value" in el && typeof el.value === "string";
-    const editable = el.isContentEditable;
-    if (!hasValue && !editable)
-      return {
-        error: `ref ${opts.ref} is not a text input (and no editable descendant)`,
-      };
-    el.focus?.();
-    if (!opts.append) {
-      if (hasValue) el.value = "";
-      else el.textContent = "";
-    }
-    if (hasValue) {
-      el.value = (opts.append ? el.value : "") + opts.text;
-    } else {
-      // For contenteditable, use insertText execCommand when available so frameworks (React, Lexical)
-      // see real beforeinput/input events with proper InputEvent.data. Falls back to textContent.
-      const ok = document.execCommand?.("insertText", false, opts.text);
-      if (!ok) el.textContent = (opts.append ? el.textContent : "") + opts.text;
-    }
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { typed: opts.text };
-  }
-
-  // Focus a ref's editable target (walking into an inner editable, like actType)
-  // and position the selection for a subsequent TRUSTED insert dispatched from
-  // the background via CDP Input.insertText. This is the prep step for
-  // browser_type's trusted path: a synthetic execCommand/value-set never reaches
-  // the internal model of a controlled contenteditable (DraftJS, Slate), so its
-  // send affordances never arm — only a real browser input event does. Here we
-  // only focus + select; the background fires the trusted insertText that
-  // replaces the selection (clear when !append) or appends at the caret.
-  function actFocusRef(opts) {
+  /**
+   * The typable element for a ref: the ref itself, or — when the ref points
+   * at a wrapper — its first typable descendant (contenteditable, <input>,
+   * <textarea>). Common on framework-built editors where the snapshot's
+   * nearest interactive node is an outer container.
+   */
+  function typeTarget(opts) {
     const raw = findByRef(opts.ref);
     if (!raw) return { error: `ref ${opts.ref} not found` };
     let el =
@@ -617,6 +849,82 @@
       return {
         error: `ref ${opts.ref} is not a text input (and no editable descendant)`,
       };
+    return { el, hasValue, editable };
+  }
+
+  function actType(opts) {
+    const t = typeTarget(opts);
+    if (t.error) return t;
+    const { el, hasValue } = t;
+    // Shared page (see "shared focus"): refuse, or save the user's focus to
+    // put back once this synchronous task has typed exactly as it would on
+    // an unviewed page.
+    const shared = opts.shared;
+    let saved = null;
+    let before;
+    if (shared) {
+      startWatching();
+      const uf = shared.viewed ? userFocus() : null;
+      const refusal = typingRefusal(el, uf, opts.append);
+      if (refusal) return refusal;
+      before = readText(el);
+      if (uf) saved = saveFocus(uf);
+    }
+    el.focus?.();
+    if (!opts.append) {
+      if (hasValue) el.value = "";
+      else el.textContent = "";
+    }
+    if (hasValue) {
+      el.value = (opts.append ? el.value : "") + opts.text;
+    } else {
+      // For contenteditable, use insertText execCommand when available so frameworks (React, Lexical)
+      // see real beforeinput/input events with proper InputEvent.data. Falls back to textContent.
+      const ok = document.execCommand?.("insertText", false, opts.text);
+      if (!ok) el.textContent = (opts.append ? el.textContent : "") + opts.text;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    const out = /** @type {any} */ ({ typed: opts.text });
+    if (shared) setVirtual(el);
+    if (saved) {
+      restoreFocus(saved);
+      // The background re-reads the field after the settle: a page that
+      // ignored text typed while the focus went back must not read as success.
+      out.shared = { restored: true, before };
+    }
+    return out;
+  }
+
+  // Focus a ref's editable target (walking into an inner editable, like actType)
+  // and position the selection for a subsequent TRUSTED insert dispatched from
+  // the background via CDP Input.insertText. This is the prep step for
+  // browser_type's trusted path: a synthetic execCommand/value-set never reaches
+  // the internal model of a controlled contenteditable (DraftJS, Slate), so its
+  // send affordances never arm — only a real browser input event does. Here we
+  // only focus + select; the background fires the trusted insertText that
+  // replaces the selection (clear when !append) or appends at the caret.
+  // On a shared page this is also the trusted type's `shared_begin`: the
+  // user's focus is saved for `shared_end` to restore.
+  function actFocusRef(opts) {
+    const t = typeTarget(opts);
+    if (t.error) return t;
+    const { el, hasValue, editable } = t;
+    const shared = opts.shared;
+    let before;
+    if (shared) {
+      startWatching();
+      pending = null;
+      inBracket = true; // shared_end, which always follows, closes it
+      beganOn = deepActive(document).el;
+      const uf = shared.viewed ? userFocus() : null;
+      const refusal = typingRefusal(el, uf, opts.append);
+      if (refusal) return refusal;
+      before = readText(el);
+      if (uf) pending = { saved: saveFocus(uf) };
+      agentTarget = el; // its trusted input is the agent's, not the user's
+      setVirtual(el);
+    }
     el.focus?.();
     if (hasValue) {
       // Select-all clears on insert (!append); caret-to-end appends.
@@ -632,13 +940,79 @@
         sel.addRange(range);
       }
     }
-    return { focused: true, editable, hasValue };
+    const out = /** @type {any} */ ({ focused: true, editable, hasValue });
+    if (shared) out.shared = { saved: !!pending, before };
+    return out;
+  }
+
+  /**
+   * Before a trusted action (CDP key, click, stroke) on a shared page: save
+   * the user's focus for `shared_end`. A key (`opts.key`) has no target of
+   * its own, so focus moves to the agent's virtual focus — or off the user's
+   * field when there is none — and the key never lands in the user's field.
+   */
+  function actSharedBegin(opts) {
+    startWatching();
+    pending = null;
+    agentTarget = null;
+    // Every engine-role trusted action is bracketed, viewed or not; unviewed,
+    // this saves nothing and only marks the agent as acting.
+    inBracket = true;
+    beganOn = deepActive(document).el;
+    const uf = opts.shared && opts.shared.viewed ? userFocus() : null;
+    if (!uf) return { saved: false };
+    pending = { saved: saveFocus(uf) };
+    if (opts.key) {
+      const v = live(lastVirtual);
+      agentTarget = v;
+      try {
+        if (v) v.focus({ preventScroll: true });
+        else uf.el.blur();
+      } catch {}
+    }
+    return { saved: true };
+  }
+
+  /**
+   * After a trusted action: note where the agent left focus (its virtual
+   * focus) and put the user's focus back. Always restores a saved focus,
+   * whether or not the page is still viewed.
+   */
+  function actSharedEnd() {
+    const p = pending;
+    const began = beganOn;
+    pending = null;
+    agentTarget = null;
+    beganOn = null;
+    inBracket = false;
+    // Where the action left focus is the agent's: compared with where it
+    // began, so a field the user left focused never becomes the agent's.
+    const now = deepActive(document).el;
+    if (now && now !== began && (!p || now !== p.saved.el)) setVirtual(now);
+    if (!p) return { restored: false };
+    restoreFocus(p.saved);
+    return { restored: true };
+  }
+
+  /** Is there a user focus on this page now (for refusals the bridge routes)? */
+  function actUserFocus() {
+    return { present: !!userFocus() };
+  }
+
+  /** The text a ref's typable target holds now (the shared-page re-read). */
+  function actReadText(opts) {
+    const t = typeTarget(opts);
+    if (t.error) return t;
+    return { text: readText(t.el) };
   }
 
   function actSelectOption(opts) {
     const el = findByRef(opts.ref);
     if (!(el instanceof HTMLSelectElement))
       return { error: `ref ${opts.ref} is not a <select>` };
+    // The user's focused <select> is the field they are using.
+    if (opts.shared && opts.shared.viewed && userFocus()?.el === el)
+      return { refuse: "user_typing_here" };
     const match = Array.from(el.options).find(
       (o) => o.value === opts.value || o.text === opts.value,
     );
@@ -680,7 +1054,15 @@
       altKey: !!opts.modifiers?.includes("Alt"),
       metaKey: !!opts.modifiers?.includes("Meta"),
     };
-    const target = document.activeElement || document.body;
+    let target = document.activeElement || document.body;
+    // Shared page with the user's focus in a field: the key goes to the
+    // agent's virtual focus (or the page body), never to the user's field.
+    // Synthetic key events move no focus, so nothing needs restoring.
+    if (opts.shared) {
+      startWatching();
+      if (opts.shared.viewed && userFocus())
+        target = live(lastVirtual) || document.body;
+    }
     target.dispatchEvent(new KeyboardEvent("keydown", init));
     target.dispatchEvent(new KeyboardEvent("keyup", init));
     return { pressed: key };
@@ -946,14 +1328,16 @@
 
   function runAct(kind, opts) {
     switch (kind) {
+      // Actions that focus nothing themselves: on a shared page the user's
+      // focus is put back if they (or a handler they ran) moved it.
       case "click":
-        return actClick(opts);
+        return around(opts, () => actClick(opts));
       case "type":
         return actType(opts);
       case "focus_ref":
         return actFocusRef(opts);
       case "select_option":
-        return actSelectOption(opts);
+        return around(opts, () => actSelectOption(opts));
       case "hover":
         return actHover(opts);
       case "scroll":
@@ -963,11 +1347,19 @@
       case "wait_for":
         return actWaitFor(opts);
       case "upload":
-        return actUpload(opts);
+        return around(opts, () => actUpload(opts));
       case "drag":
-        return actDrag(opts);
+        return around(opts, () => actDrag(opts));
       case "drop":
-        return actDrop(opts);
+        return around(opts, () => actDrop(opts));
+      case "shared_begin":
+        return actSharedBegin(opts);
+      case "shared_end":
+        return actSharedEnd();
+      case "user_focus":
+        return actUserFocus();
+      case "read_text":
+        return actReadText(opts);
       default:
         return { error: `unknown act kind: ${kind}` };
     }
@@ -975,7 +1367,15 @@
 
   globalThis.__mcpAct = function (kind, opts) {
     notifyAction("start", kind, opts?.ref);
-    const out = /** @type {any} */ (runAct(kind, opts));
+    // Input events this synchronous call causes are the agent's, never the
+    // user's typing (the trusted ones of execCommand included).
+    syncActing++;
+    let out;
+    try {
+      out = /** @type {any} */ (runAct(kind, opts));
+    } finally {
+      syncActing--;
+    }
     if (out && typeof out.then === "function") {
       return out.then((r) => {
         notifyAction("end", kind, opts?.ref);

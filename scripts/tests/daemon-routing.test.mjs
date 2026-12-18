@@ -1209,3 +1209,174 @@ test("live daemon: an engine claim refused while unconfirmed holds no lease and 
   const listed = await b.call({ type: "list_tabs", browser: "engine" });
   assert.equal(listed.result.find((x) => x.id === tabB).leasedBy, undefined);
 });
+
+// ─── close_tab holder check ──────────────────────────────────────────
+
+test("live daemon: close_tab on another session's tab is refused tab_leased like switch_tab, unless forced", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const ext = fakeExtension(d.relay, "", [tab(11), tab(12)]);
+  await ext.opened;
+  t.after(() => ext.ws.close());
+  const holder = await fakeBridge(d.endpoint, { agentLabel: "holder" });
+  const other = await fakeBridge(d.endpoint, { agentLabel: "other" });
+  t.after(() => (holder.close(), other.close()));
+  assert.equal((await holder.call({ type: "switch_tab", tabId: 11 })).ok, true);
+
+  const claim = await other.call({ type: "switch_tab", tabId: 11 });
+  const close = await other.call({ type: "close_tab", tabId: 11 });
+  assert.equal(close.ok, false);
+  assert.equal(close.error, "tab_leased");
+  assert.equal(close.error, claim.error, "the same refusal as a claim");
+  assert.equal(close.leasedBy, "holder");
+  assert.equal(close.since, claim.since);
+  assert.match(close.hint, /call browser_close_tab again with force:true and reason:"…" to close it anyway/);
+  assert.ok(!ext.requests.some((r) => r.command.kind === "tabs_remove"), "nothing closed");
+  assert.equal((await holder.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } })).ok, true);
+
+  // The holder itself, and an unheld tab, close as before.
+  assert.equal((await other.call({ type: "close_tab", tabId: 12 })).ok, true);
+  // Forced (the bridge requires a reason with it): closed, and the lease is gone.
+  const forced = await other.call({ type: "close_tab", tabId: 11, force: true, reason: "test" });
+  assert.equal(forced.ok, true);
+  assert.ok(ext.requests.some((r) => r.command.kind === "tabs_remove" && r.command.tabId === 11));
+  assert.equal(
+    (await holder.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } })).error,
+    "lease_required",
+  );
+});
+
+// ─── a browser that just dropped is waited for ───────────────────────
+
+test("live daemon: a call that finds a browser just dropped waits for its reconnection; a deliberate close fails at once", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+  t.after(() => b.close());
+  const first = fakeExtension(d.relay, "", [tab(11)]);
+  await first.opened;
+  // The worker is stopped: its socket drops without a close frame.
+  first.ws.terminate();
+  await waitFor(async () => (await b.call({ type: "browser_state" })).result.chrome === false, 5000, "drop seen");
+  // The call waits (no sleep, no resend) and goes on the reconnection.
+  const pending = b.call({ type: "list_tabs", browser: "chrome" });
+  const back = fakeExtension(d.relay, "", [tab(13)]);
+  await back.opened;
+  const r = await pending;
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.result.map((x) => x.id), [13]);
+  // A deliberate close (close frame 1000/1005) is not expected back: at once.
+  back.ws.close();
+  await waitFor(async () => {
+    const x = await b.call({ type: "list_tabs", browser: "chrome" });
+    return !x.ok && x.kind === "extension_disconnected" ? x : null;
+  }, 5000, "deliberate close fails fast");
+});
+
+// ─── default browser (BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER) ────────
+
+test("default browser: auto, chrome or engine; anything else fails plainly at startup; tool text says the default", async () => {
+  const { parseDefaultBrowser, registerTabTools, serverInstructions } = await import("../../dist/test-exports.mjs");
+  assert.equal(parseDefaultBrowser(undefined, "a"), "auto");
+  assert.equal(parseDefaultBrowser("", "a"), "auto");
+  assert.equal(parseDefaultBrowser(" Chrome ", undefined), "chrome");
+  assert.equal(parseDefaultBrowser("engine", "a"), "engine");
+  assert.throws(
+    () => parseDefaultBrowser("firefox", "a"),
+    /^Error: BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER="firefox" is not valid; use auto, chrome or engine$/,
+  );
+  assert.throws(() => parseDefaultBrowser("engine", undefined), /needs BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID/);
+  assert.match(serverInstructions(true), /default auto: chrome when connected/);
+  assert.match(serverInstructions(true, "engine"), /\(default here: engine\)/);
+  assert.match(serverInstructions(true, "chrome"), /default here: chrome — the user's Chrome; if it is not connected the call fails/);
+
+  // The open_tab handler: an omitted browser takes the default; the call's own wins.
+  const make = (defaultBrowser, fail) => {
+    const tools = new Map();
+    const server = { registerTool: (name, def, handler) => tools.set(name, { def, handler }) };
+    const sent = [];
+    const daemon = {
+      sessionId: "s",
+      send: async (req) => {
+        sent.push(req);
+        if (fail) {
+          const e = new Error("extension not connected");
+          e.kind = "extension_disconnected";
+          throw e;
+        }
+        return { id: 1, browser: req.browser };
+      },
+      takeEnv: () => undefined,
+      takeTab: () => undefined,
+    };
+    registerTabTools(server, { daemon, session: {} }, { defaultBrowser });
+    return { open: tools.get("browser_open_tab"), sent };
+  };
+  const text = (res) => JSON.parse(res.content.at(-1).text);
+  for (const [def, want] of [["auto", "auto"], ["chrome", "chrome"], ["engine", "engine"]]) {
+    const { open, sent } = make(def);
+    await open.handler({ url: "https://a.test/" });
+    assert.equal(sent[0].browser, want, `default ${def}`);
+    await open.handler({ url: "https://a.test/", browser: "chrome" });
+    assert.equal(sent[1].browser, "chrome", "the call's own browser wins");
+  }
+  const desc = (def) => make(def).open.def.inputSchema.browser.description;
+  assert.match(desc("auto"), /Omit for the default, "auto"/);
+  assert.match(desc("engine"), /Omit for the default here, "engine"/);
+  assert.match(desc("chrome"), /Omit for the default here, "chrome" \(if the user's Chrome is not connected the call fails/);
+  // Default chrome with Chrome down: a plain error naming the setting; never the engine browser.
+  const { open, sent } = make("chrome", true);
+  const res = await open.handler({ url: "https://a.test/" });
+  assert.equal(res.isError, true);
+  assert.match(text(res).error, /The user's Chrome is not connected, and this server is set to open tabs there .*BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER=chrome/);
+  assert.deepEqual(sent.map((r) => r.browser), ["chrome"], "tried Chrome only");
+});
+
+// ─── wake joiners ────────────────────────────────────────────────────
+
+test("wake: a caller joining a start in flight shares the one POST but keeps its own deadline and message", async (t) => {
+  const { wakeHostBrowser } = await import("../../dist/test-exports.mjs");
+  let posts = 0;
+  let answer = null;
+  const host = createHttpServer((req, res) => {
+    posts++;
+    answer = () => res.writeHead(200, { "content-type": "application/json" }).end('{"browser":"started"}');
+  });
+  await new Promise((r) => host.listen(0, "127.0.0.1", r));
+  t.after(() => host.close());
+  const url = `http://127.0.0.1:${host.address().port}/wake`;
+  const ready = [];
+  const opts = (limitMs) => ({
+    hostBrowserId: "joiner",
+    url,
+    limitMs,
+    awaitReady: async (ms) => void ready.push(ms),
+  });
+
+  // A starts; the host is slow. B joins 300 ms later with the same limit.
+  const t0 = Date.now();
+  const a = wakeHostBrowser(opts(600)).then(() => "ok", (e) => e);
+  await waitFor(() => posts === 1, 5000, "first POST");
+  await new Promise((r) => setTimeout(r, 300));
+  const b = wakeHostBrowser(opts(600)).then(() => "ok", (e) => e);
+  // A's own deadline passes with the start still in flight.
+  const errA = await a;
+  assert.match(errA.message, /did not start within 1s — retry the call/);
+  assert.doesNotMatch(errA.message, /joined/);
+  // B is still waiting on its own deadline; the host answers in time for it.
+  answer();
+  assert.equal(await b, "ok", "the joiner's own deadline, not the first caller's");
+  assert.ok(Date.now() - t0 >= 600);
+  assert.equal(posts, 1, "one shared wake POST");
+  assert.equal(ready.length, 1, "B then waited for readiness on its own remaining time");
+
+  // A joiner whose own deadline passes says that it joined a start in progress.
+  posts = 0;
+  const c = wakeHostBrowser(opts(400)).then(() => "ok", (e) => e);
+  await waitFor(() => posts === 1, 5000, "second POST");
+  const dj = wakeHostBrowser(opts(400)).then(() => "ok", (e) => e);
+  const [errC, errD] = await Promise.all([c, dj]);
+  assert.match(errC.message, /did not start within 0s — retry/);
+  assert.match(errD.message, /did not start within 0s of this call, which joined a start already in progress — retry/);
+  assert.equal(posts, 1);
+});

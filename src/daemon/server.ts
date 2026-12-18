@@ -20,6 +20,7 @@ import {
   ExtEvent,
   ExtCancelUserWait,
   IndicatorState,
+  Lease,
   TabInfo,
   TabId,
   TabEnvState,
@@ -157,7 +158,25 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
    * "extension not connected" error so the agent sees the probable cause
    * (SW killed? daemon replaced it? clean close?) and how stale it is.
    */
-  const lastExtDisconnect = new Map<BrowserKey, { at: number; cause: string }>();
+  const lastExtDisconnect = new Map<BrowserKey, { at: number; cause: string; code: number }>();
+
+  /**
+   * A browser whose socket dropped (rather than being closed on purpose) a
+   * moment ago is expected back: its worker was stopped or restarted and
+   * redials on its next start (reconnect backoff capped at 15 s; a stopped
+   * MV3 worker restarts on its keep-alive alarm, every 24 s). A call that
+   * finds it disconnected then waits for its next connection — the
+   * connection itself is the signal — bounded by the call's own deadline,
+   * instead of failing at once. A deliberate close (1000/1005), a browser
+   * never seen by this daemon, or one gone longer than this fails at once.
+   */
+  const RECONNECT_EXPECTED_MS = 30_000;
+  const socketWaiters = new Map<BrowserKey, Set<() => void>>();
+  function reconnectExpected(key: BrowserKey): boolean {
+    const last = lastExtDisconnect.get(key);
+    if (!last || last.code === 1000 || last.code === 1005) return false;
+    return Date.now() - last.at <= RECONNECT_EXPECTED_MS;
+  }
 
   const isConnected = (key: BrowserKey): boolean =>
     extSockets.get(key)?.readyState === WebSocket.OPEN;
@@ -314,10 +333,16 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       if (extSockets.get(key) === ws) {
         extSockets.delete(key);
         engineConfirmed.delete(key);
-        lastExtDisconnect.set(key, { at: Date.now(), cause });
+        lastExtDisconnect.set(key, { at: Date.now(), cause, code });
       }
     });
     rebroadcastIndicators(key);
+    // Calls that found this browser disconnected and waited for it go now.
+    const waiters = socketWaiters.get(key);
+    if (waiters) {
+      socketWaiters.delete(key);
+      for (const go of waiters) go();
+    }
   }
 
   // Extension service workers are wiped on every reload; their per-tab Maps come back empty.
@@ -500,8 +525,10 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         namedLocalId = browserIdx.fromGlobal(command.tabId).localId;
         wire = { ...command, tabId: namedLocalId };
       }
-      const sock = extSockets.get(key);
-      if (!sock || sock.readyState !== WebSocket.OPEN) {
+      // The call's deadline covers a wait for the browser to reconnect (if
+      // any) and the extension's reply.
+      const deadline = Date.now() + inferExtTimeout(command);
+      const notConnected = (): Error => {
         // Fold in the last-known disconnect cause + age — "SW closed 4s ago"
         // reads very differently from "closed 2h ago" (dead extension).
         const last = lastExtDisconnect.get(key);
@@ -516,56 +543,86 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         err.tabId = tabId;
         err.recovery = engine ? ENGINE_DISCONNECT_RECOVERY_HINT : EXT_DISCONNECT_RECOVERY_HINT;
         err.hint = err.recovery;
-        reject(err);
+        return err;
+      };
+      const open = (): WebSocket | undefined => {
+        const s = extSockets.get(key);
+        return s && s.readyState === WebSocket.OPEN ? s : undefined;
+      };
+      const current = open();
+      if (current) {
+        sendOn(current);
         return;
       }
-      const id = randomBytes(8).toString("hex");
-      const req: ExtRequest = { id, tabId: localTabId, command: wire };
-      pendingExt.set(id, (m) => {
-        userHolds.delete(id);
-        // Environment passthrough: the extension stamps per-tab env state on
-        // BOTH ok and error responses; park it for the enclosing bridge exec
-        // to consume (handleBridgeLine) since `resolve(m.result)` drops the
-        // envelope.
-        if (m.env && tabId !== undefined)
-          envByTab.set(tabId, globalizeEnv(browserIdx, key, m.env));
-        if (m.ok) resolve(globalizeResult(browserIdx, key, command.kind, m.result));
-        else {
-          // A guard refusal names the browser's own tab id; the agent only
-          // ever sees global ids.
-          const text =
-            m.code === "not_agent_page"
-              ? globalizeRefusal(browserIdx, key, m.error, namedLocalId)
-              : m.error;
-          const err: any = new Error(text);
-          // Refusal codes from an engine-role extension's guard (e.g.
-          // not_agent_page, engine_unconfirmed) ride out as the error kind.
-          if (m.code) err.kind = m.code;
-          // Extension-side timeouts often mean a CDP attach is wedged; surface
-          // the same recovery hint shape.
-          if (/timeout/i.test(m.error)) {
-            err.kind = "extension_timeout";
-            err.tabId = tabId;
-            err.hint = `extension call timed out (tabId ${tabId ?? "n/a"}); check that the tab is still alive and the extension is responsive`;
+      if (!reconnectExpected(key)) {
+        reject(notConnected());
+        return;
+      }
+      let waiters = socketWaiters.get(key);
+      if (!waiters) socketWaiters.set(key, (waiters = new Set()));
+      const set = waiters;
+      const go = () => {
+        clearTimeout(timer);
+        const s = open();
+        if (s) sendOn(s);
+        else reject(notConnected());
+      };
+      const timer = setTimeout(() => {
+        set.delete(go);
+        if (!set.size && socketWaiters.get(key) === set) socketWaiters.delete(key);
+        reject(notConnected());
+      }, Math.max(1, deadline - Date.now()));
+      set.add(go);
+
+      function sendOn(sock: WebSocket): void {
+        const id = randomBytes(8).toString("hex");
+        const req: ExtRequest = { id, tabId: localTabId, command: wire };
+        pendingExt.set(id, (m) => {
+          userHolds.delete(id);
+          // Environment passthrough: the extension stamps per-tab env state on
+          // BOTH ok and error responses; park it for the enclosing bridge exec
+          // to consume (handleBridgeLine) since `resolve(m.result)` drops the
+          // envelope.
+          if (m.env && tabId !== undefined)
+            envByTab.set(tabId, globalizeEnv(browserIdx, key, m.env));
+          if (m.ok) resolve(globalizeResult(browserIdx, key, command.kind, m.result));
+          else {
+            // A guard refusal names the browser's own tab id; the agent only
+            // ever sees global ids.
+            const text =
+              m.code === "not_agent_page"
+                ? globalizeRefusal(browserIdx, key, m.error, namedLocalId)
+                : m.error;
+            const err: any = new Error(text);
+            // Refusal codes from an engine-role extension's guard (e.g.
+            // not_agent_page, engine_unconfirmed) ride out as the error kind.
+            if (m.code) err.kind = m.code;
+            // Extension-side timeouts often mean a CDP attach is wedged; surface
+            // the same recovery hint shape.
+            if (/timeout/i.test(m.error)) {
+              err.kind = "extension_timeout";
+              err.tabId = tabId;
+              err.hint = `extension call timed out (tabId ${tabId ?? "n/a"}); check that the tab is still alive and the extension is responsive`;
+            }
+            reject(err);
           }
-          reject(err);
-        }
-      });
-      setTimeout(() => {
-        if (pendingExt.delete(id)) {
-          const waitingOnUser = userHolds.delete(id);
-          journal("ext_command_timeout", { kind: command.kind, tabId, ...(waitingOnUser ? { userHeld: true } : {}) });
-          // The call is over: its input must not land when the user lets go.
-          if (waitingOnUser && sock.readyState === WebSocket.OPEN) {
-            const cancel: ExtCancelUserWait = { command: { kind: "cancel_user_wait", requestId: id } };
-            try {
-              sock.send(JSON.stringify(cancel));
-            } catch {}
+        });
+        setTimeout(() => {
+          if (pendingExt.delete(id)) {
+            const waitingOnUser = userHolds.delete(id);
+            journal("ext_command_timeout", { kind: command.kind, tabId, ...(waitingOnUser ? { userHeld: true } : {}) });
+            // The call is over: its input must not land when the user lets go.
+            if (waitingOnUser && sock.readyState === WebSocket.OPEN) {
+              const cancel: ExtCancelUserWait = { command: { kind: "cancel_user_wait", requestId: id } };
+              try {
+                sock.send(JSON.stringify(cancel));
+              } catch {}
+            }
+            reject(extTimeoutError(tabId, waitingOnUser));
           }
-          reject(extTimeoutError(tabId, waitingOnUser));
-        }
-      }, inferExtTimeout(command));
-      sock.send(JSON.stringify(req));
+        }, Math.max(1, deadline - Date.now()));
+        sock.send(JSON.stringify(req));
+      }
     });
   }
 
@@ -833,6 +890,11 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         // The tab's own browser closes it (with its local id); the global id
         // alone would otherwise route the close to chrome.
         const key = assertReachable(client, req.tabId);
+        // Another session's tab: refused exactly like switch_tab's claim,
+        // unless force (the bridge requires a reason with it).
+        const held = leases.get(req.tabId);
+        if (held && held.sessionId !== client.sessionId && !req.force)
+          throw tabLeasedError(req.tabId, held, "browser_close_tab", "close it anyway");
         await sendExt({ kind: "tabs_remove", tabId: req.tabId }, undefined, key);
         leases.dropTab(req.tabId);
         tabsCache.delete(req.tabId);
@@ -863,13 +925,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           force: req.force,
           reason: req.reason,
         });
-        if (!r.ok) {
-          const e: any = new Error("tab_leased");
-          e.leasedBy = r.held.agentLabel ?? r.held.sessionId;
-          e.since = new Date(r.held.claimedAt).toISOString();
-          e.hint = `tab ${req.tabId} is leased by another session; call browser_switch_tab again with force:true and reason:"…" to revoke`;
-          throw e;
-        }
+        if (!r.ok) throw tabLeasedError(req.tabId, r.held, "browser_switch_tab", "revoke");
         if (tabKey === CHROME_KEY) {
           pushIndicator(req.tabId, {
             state: "leased",
@@ -942,6 +998,15 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return await sendExt(req.command, req.tabId);
       }
     }
+  }
+
+  /** Another session holds this tab: the one refusal claim and close share. */
+  function tabLeasedError(tabId: TabId, held: Lease, tool: string, action: string): Error {
+    const e: any = new Error("tab_leased");
+    e.leasedBy = held.agentLabel ?? held.sessionId;
+    e.since = new Date(held.claimedAt).toISOString();
+    e.hint = `tab ${tabId} is leased by another session; call ${tool} again with force:true and reason:"…" to ${action}`;
+    return e;
   }
 
   function notAgentPage(tabId: TabId): Error {

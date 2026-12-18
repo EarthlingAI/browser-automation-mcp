@@ -10,16 +10,25 @@ import { TabInfo } from "../../protocol";
 import { TAB_ID_STRIDE } from "../../daemon/browsers";
 import { coerceBoolean } from "./coerce";
 import { HOST_BROWSER_START_LIMIT_MS } from "../wake";
+import { DEFAULT_BROWSER_ENV, DefaultBrowser } from "../meta";
 
 const ENGINE_DESC =
   '"engine" = a browser run by the host application that embeds this server; its pages are shared with the user, who may be using them';
 
-const openBrowserSchema = z
-  .enum(["auto", "chrome", "engine"])
-  .default("auto")
-  .describe(
-    `"chrome" = the user's own Chrome; ${ENGINE_DESC}. "auto" (default) = chrome when the user's extension is connected, else the engine browser.`,
-  );
+/** `browser` for browser_open_tab; omitted = this server's default browser. */
+function openBrowserSchema(defaultBrowser: DefaultBrowser) {
+  const auto = `"auto" = chrome when the user's extension is connected, else the engine browser`;
+  const omitted =
+    defaultBrowser === "chrome"
+      ? `Omit for the default here, "chrome" (if the user's Chrome is not connected the call fails; nothing is opened in the engine browser).`
+      : defaultBrowser === "engine"
+        ? `Omit for the default here, "engine".`
+        : `Omit for the default, "auto".`;
+  return z
+    .enum(["auto", "chrome", "engine"])
+    .optional()
+    .describe(`"chrome" = the user's own Chrome; ${ENGINE_DESC}. ${auto}. ${omitted}`);
+}
 
 const listBrowserSchema = z
   .enum(["chrome", "engine"])
@@ -33,7 +42,14 @@ function isEngineTab(tabId: number | undefined): boolean {
   return tabId !== undefined && tabId >= TAB_ID_STRIDE;
 }
 
-export function registerTabTools(server: McpServer, ctx: ToolContext): void {
+export function registerTabTools(
+  server: McpServer,
+  ctx: ToolContext,
+  opts: { defaultBrowser?: DefaultBrowser } = {},
+): void {
+  // Env BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER: where a call that names no
+  // browser goes. A call's own `browser` always wins.
+  const defaultBrowser = opts.defaultBrowser ?? "auto";
   registerTool(server, ctx, {
     name: "browser_list_tabs",
     action: "tab",
@@ -108,23 +124,39 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
         .describe(
           "Open in a fresh incognito window. Best-effort: this extension may be blocked from driving incognito tabs unless the user enabled \"Allow in Incognito\" — you'll get an honest error if so.",
         ),
-      browser: openBrowserSchema,
+      browser: openBrowserSchema(defaultBrowser),
       show: z
         .preprocess(coerceBoolean, z.boolean().default(false))
         .describe(
-          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser left at auto, show:true opens it in the engine browser when you have one and it is connected or the host application starts it on demand, else in Chrome.",
+          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser at auto, show:true opens it in the engine browser when you have one and it is connected or the host application starts it on demand, else in Chrome.",
         ),
     },
     handler: async ({ url, background, windowId, incognito, browser, show }) => {
-      const tab = (await ctx.daemon.send({
-        type: "open_tab",
-        url,
-        background,
-        windowId,
-        incognito,
-        browser: browser ?? "auto",
-        ...(show ? { show: true } : {}),
-      })) as TabInfo & { navigated?: boolean; settledAt?: number };
+      const chosen = browser ?? defaultBrowser;
+      let tab: TabInfo & { navigated?: boolean; settledAt?: number };
+      try {
+        tab = (await ctx.daemon.send({
+          type: "open_tab",
+          url,
+          background,
+          windowId,
+          incognito,
+          browser: chosen,
+          ...(show ? { show: true } : {}),
+        })) as TabInfo & { navigated?: boolean; settledAt?: number };
+      } catch (err: any) {
+        // Defaulted to the user's Chrome by this server's setting: say so
+        // plainly. The engine browser is never woken or used instead.
+        if (!browser && defaultBrowser === "chrome" && err?.kind === "extension_disconnected") {
+          const e: any = new Error(
+            `The user's Chrome is not connected, and this server is set to open tabs there when a call names no browser (${DEFAULT_BROWSER_ENV}=chrome), so nothing was opened. Ask the user to open Chrome, or pass browser:"engine" to use the engine browser.`,
+          );
+          e.kind = err.kind;
+          e.recovery = err.recovery;
+          throw e;
+        }
+        throw err;
+      }
       ctx.session.lastLeasedTab = tab.id;
       return tab;
     },
@@ -134,7 +166,8 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     name: "browser_close_tab",
     action: "tab",
     title: "Close a tab",
-    description: "Close a tab by id. Releases the lease.",
+    description:
+      "Close a tab by id. Releases the lease. A tab another session holds is refused tab_leased (with leasedBy), as browser_switch_tab is; pass force:true with a reason to close it anyway.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -143,9 +176,21 @@ export function registerTabTools(server: McpServer, ctx: ToolContext): void {
     },
     schema: {
       tabId: z.coerce.number().int().describe("Tab id from browser_list_tabs."),
+      force: z
+        .preprocess(coerceBoolean, z.boolean().default(false))
+        .describe("Close a tab another session holds. Required reason."),
+      reason: z
+        .string()
+        .optional()
+        .describe("Why you are closing another session's tab. Required when force:true."),
     },
-    handler: async ({ tabId }) => {
-      const r = await ctx.daemon.send({ type: "close_tab", tabId });
+    handler: async ({ tabId, force, reason }) => {
+      if (force && !reason) throw new Error("force:true requires reason");
+      const r = await ctx.daemon.send({
+        type: "close_tab",
+        tabId,
+        ...(force ? { force, reason } : {}),
+      });
       if (ctx.session.lastLeasedTab === tabId)
         ctx.session.lastLeasedTab = undefined;
       return r;

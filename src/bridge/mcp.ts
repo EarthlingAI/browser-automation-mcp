@@ -9,7 +9,7 @@ import { registerTabTools } from "./tools/tabs";
 import { registerObserveTools } from "./tools/observe";
 import { registerInteractTools } from "./tools/interact";
 import { registerNetTools } from "./tools/net";
-import { BUILD_STAMP, serverInstructions } from "./meta";
+import { BUILD_STAMP, DefaultBrowser, serverInstructions } from "./meta";
 
 export interface BridgeOptions {
   agentLabel?: string;
@@ -19,6 +19,8 @@ export interface BridgeOptions {
   hostBrowserId?: string;
   /** Host's wake URL (env BROWSER_AUTOMATION_MCP_HOST_WAKE_URL); absent = never woken. */
   hostWakeUrl?: string;
+  /** Where a call that names no browser goes (env BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER). */
+  defaultBrowser?: DefaultBrowser;
   replaceDaemonFn?: (
     old: { port: number; token: string },
     requestShutdown: () => Promise<void>,
@@ -38,9 +40,9 @@ async function buildServer(opts: BridgeOptions): Promise<{ server: McpServer; da
   const ctx = { daemon, session };
   const server = new McpServer(
     { name: "browser-automation-mcp", version: "0.1.0" },
-    { instructions: serverInstructions(!!opts.hostBrowserId) },
+    { instructions: serverInstructions(!!opts.hostBrowserId, opts.defaultBrowser) },
   );
-  registerTabTools(server, ctx);
+  registerTabTools(server, ctx, { defaultBrowser: opts.defaultBrowser });
   registerObserveTools(server, ctx);
   registerInteractTools(server, ctx);
   registerNetTools(server, ctx);

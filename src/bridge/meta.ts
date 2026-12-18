@@ -33,12 +33,49 @@ Responses may carry an 'environment' field when the browser acted around your co
  * identity (BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — a standalone install
  * never mentions a browser it cannot reach.
  */
-export const HOST_BROWSER_INSTRUCTIONS = `Two browsers: "chrome" (the user's own Chrome) and "engine" (a browser run by the host application that embeds this server; its pages are shared with the user through the host's viewer). Tab results carry \`browser\`; browser_list_tabs lists both unless narrowed; browser_open_tab picks one with \`browser\` (default auto: chrome when connected; show:true prefers the engine browser). In the engine browser, environment.userActed:true means the user used the page since your last snapshot — re-snapshot before reusing refs. You are never refused because the user is using a page; an input action waits while the user holds a key, mouse button or touch there and proceeds on release (environment.waitedForUserMs says how long).`;
+export type DefaultBrowser = "auto" | "chrome" | "engine";
 
-export function serverInstructions(hasHostBrowser: boolean): string {
-  return hasHostBrowser
-    ? `${SERVER_INSTRUCTIONS}
+/** How browser_open_tab picks a browser when the call names none. */
+export function defaultBrowserPhrase(d: DefaultBrowser): string {
+  if (d === "chrome") return "default here: chrome — the user's Chrome; if it is not connected the call fails, nothing opens in the engine browser";
+  if (d === "engine") return "default here: engine";
+  return "default auto: chrome when connected; show:true prefers the engine browser";
+}
 
-${HOST_BROWSER_INSTRUCTIONS}`
-    : SERVER_INSTRUCTIONS;
+export const HOST_BROWSER_INSTRUCTIONS = `Two browsers: "chrome" (the user's own Chrome) and "engine" (a browser run by the host application that embeds this server; its pages are shared with the user through the host's viewer). Tab results carry \`browser\`; browser_list_tabs lists both unless narrowed; browser_open_tab picks one with \`browser\` (${defaultBrowserPhrase("auto")}). In the engine browser, environment.userActed:true means the user used the page since your last snapshot — re-snapshot before reusing refs. An input action waits while the user holds a key, mouse button or touch there and proceeds on release (environment.waitedForUserMs says how long). On a page the user is viewing, your input never takes their typing focus: you act on your target and their focus and selection are put back. Refusals there: user_typing_here (the target is the field they are typing in; use another field or ask them) and user_text_unseen (replacing text they typed since your last snapshot; snapshot first, append is always allowed), and user_typing_elsewhere (a field inside an embedded cross-origin frame while they type elsewhere on the page); not_taken means the page did not accept your text while their focus was kept, never a silent success. Trusted input (trusted:true, browser_click_xy, browser_draw) briefly holds the real focus, so a key the user presses in that moment can land in your target.`;
+
+export function serverInstructions(hasHostBrowser: boolean, defaultBrowser: DefaultBrowser = "auto"): string {
+  if (!hasHostBrowser) return SERVER_INSTRUCTIONS;
+  const host =
+    defaultBrowser === "auto"
+      ? HOST_BROWSER_INSTRUCTIONS
+      : HOST_BROWSER_INSTRUCTIONS.replace(
+          `(${defaultBrowserPhrase("auto")})`,
+          `(${defaultBrowserPhrase(defaultBrowser)})`,
+        );
+  return `${SERVER_INSTRUCTIONS}
+
+${host}`;
+}
+
+export const DEFAULT_BROWSER_ENV = "BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER";
+
+/**
+ * The browser a call that names none goes to (env
+ * BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER): "auto" (absent or empty; today's
+ * rule), "chrome" or "engine". Anything else, or "engine" without a host
+ * browser id, throws a plain startup error — never a silent fallback.
+ */
+export function parseDefaultBrowser(raw: string | undefined, hostBrowserId: string | undefined): DefaultBrowser {
+  const v = raw?.trim().toLowerCase() ?? "";
+  if (v === "" || v === "auto") return "auto";
+  if (v === "chrome") return "chrome";
+  if (v === "engine") {
+    if (!hostBrowserId)
+      throw new Error(
+        `${DEFAULT_BROWSER_ENV}=engine needs BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID: without a host browser identity there is no engine browser to default to`,
+      );
+    return "engine";
+  }
+  throw new Error(`${DEFAULT_BROWSER_ENV}="${raw}" is not valid; use auto, chrome or engine`);
 }

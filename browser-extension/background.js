@@ -29,11 +29,17 @@
 import ROLE_STATIC from "./engine-role.js";
 import {
   createEngineGuard,
+  createHeldReporter,
   createPopupTracker,
   createRelayDiagnostics,
   dispatchesInput,
   guardError,
   NOT_AGENT_ORIGIN,
+  NOT_TAKEN,
+  resolveStartup,
+  sharedFocusError,
+  textTaken,
+  USER_TYPING_ELSEWHERE,
 } from "./engine-guard.js";
 
 const ENGINE_ROLE = ROLE_STATIC?.role === "engine";
@@ -50,8 +56,11 @@ const guard = createEngineGuard({
   hostUrl: chrome.runtime.getURL("host.json"),
 });
 // Relay port + identity from host.json, read with no-store at worker start
-// (engine role only; see startEngineRole at the bottom of this file).
+// (engine role only; see the startup at the bottom of this file).
 let hostRelay = null; // { relayPort, hostBrowserId }
+// Set when this copy refuses to serve (a torn copy; see resolveStartup):
+// it never connects, and the host reads why through status().
+let refusedReason = null;
 // Wrap tab-touching chrome APIs synchronously at worker evaluation, before
 // any listener below can fire — no window where an event path runs unguarded.
 if (ENGINE_ROLE) guard.wrapChromeApis(chrome);
@@ -146,12 +155,17 @@ try {
         ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
       }
     } catch {}
+    // Engine role, still unconfirmed (the start fetch failed and no push has
+    // come): fetch the set again on this tick — the guard has no timer.
+    if (ENGINE_ROLE && hostRelay) void guard.refreshIfUnconfirmed();
   });
 } catch (e) {
   console.error("[browser-bg] keepalive setup failed:", e?.message ?? e);
 }
 
 function connect() {
+  // A torn copy never dials anything (see refuseToServe).
+  if (refusedReason) return;
   // Each listener acts only for its own socket: a stale socket's late event
   // must never touch (or null out) the current one.
   let sock;
@@ -182,6 +196,9 @@ function connect() {
     // forgot with the previous socket, as an event too — a daemon that
     // predates the hello flag reads only this.
     if (ENGINE_ROLE && servingConfirmed) announceConfirmed();
+    // Engine role, unconfirmed: the relay coming up is a signal to fetch the
+    // set again (the start fetch may have failed before any push).
+    if (ENGINE_ROLE) void guard.refreshIfUnconfirmed();
     void emitInitialTabs();
   });
   sock.addEventListener("message", (ev) => void handleMessage(ev.data));
@@ -373,6 +390,10 @@ async function engineGate(req) {
   const c = req.command;
   const tabId = req.tabId;
   if (c.kind === "annotate_image") return; // no tab, pure image work
+  // Unconfirmed: a command that needs the set fetches it first (one shared
+  // fetch), then the checks below refuse if it is still not known — fail
+  // closed, with no retry timer.
+  if (!guard.isConfirmed()) await guard.refreshIfUnconfirmed();
   if (c.kind === "indicator_state") {
     if (c.state?.state === "released") {
       pendingIndicators.delete(tabId);
@@ -402,6 +423,7 @@ if (ENGINE_ROLE) {
       build: ROLE_BUILD,
       manifestVersion: chrome.runtime.getManifest().version,
       relay: relayDiag.status(ws?.readyState, ws ? wsSeq : undefined),
+      ...(heldReporter ? { heldReport: heldReporter.status() } : {}),
     }),
   };
   guard.onConfirm(async () => {
@@ -424,6 +446,7 @@ if (ENGINE_ROLE) {
         console.error(`[browser-bg] parked lease on tab ${tabId} not replayed:`, e?.message ?? e);
       }
     }
+    reportHeld();
   });
   guard.onChange(async ({ added, removed }) => {
     // Revocation: a page that left the set is dropped at once — debugger
@@ -449,6 +472,7 @@ if (ENGINE_ROLE) {
     // A pop-up from a held tab that the host adopted a moment later is
     // reported now (synchronously, before any await, so it is reported once).
     enginePopups.changed({ added, removed });
+    reportHeld();
     for (const tabId of added) {
       try {
         const t = await chrome.tabs.get(tabId);
@@ -456,6 +480,33 @@ if (ENGINE_ROLE) {
       } catch {}
     }
   });
+}
+
+// ─── held/busy report to the host (engine role) ─────────────────────
+//
+// The host marks the pages this extension's agents hold, and the one an
+// action is running on now, in its own UI. Every change to either is sent
+// to host.json's heldPath (coalesced, no timer; createHeldReporter). Busy is
+// the tab of the most recent dispatch still in flight. Tab ids map to target
+// ids through the guard, and only claimable tabs count. Nothing in the user's
+// own Chrome.
+let heldReporter = null; // set at startup when the host gave a heldPath
+const busyDispatches = []; // [{id, tabId}] in start order, while in flight
+
+function reportHeld() {
+  if (!ENGINE_ROLE || !heldReporter) return;
+  const held = [];
+  for (const [tabId, st] of indicatorState) {
+    if (st?.state !== "leased" || !guard.tabAllowed(tabId)) continue;
+    const target = guard.targetOf(tabId);
+    if (target) held.push(target);
+  }
+  let busy = null;
+  for (let i = busyDispatches.length - 1; i >= 0 && busy == null; i--) {
+    const { tabId } = busyDispatches[i];
+    if (guard.tabAllowed(tabId)) busy = guard.targetOf(tabId) ?? null;
+  }
+  heldReporter.update({ launch: guard.launch(), held, busy });
 }
 
 function tabInfoOf(t) {
@@ -537,6 +588,12 @@ async function dispatch(req) {
     }
   }
   if (c.kind === "indicator_state") return applyIndicatorState(tabId, c.state);
+  // Shared focus (engine role): whether the user has a live view of the page
+  // is read once, here, as the action starts; the page-side helpers act on
+  // that value for the whole action (a view opening or closing mid-action
+  // changes nothing for it — a focus saved is restored regardless).
+  if (ENGINE_ROLE && tabId != null && SHARED_FOCUS_KINDS.has(c.kind))
+    c.shared = { viewed: guard.userViewing(tabId) };
   // A tree snapshot is the agent re-reading the page: user activity up to
   // now is accounted for.
   if (c.kind === "snapshot_capture" && c.withTree) noteUserBaseline(tabId);
@@ -551,9 +608,15 @@ async function dispatch(req) {
   }
   if (tabId == null) return dispatchInner(req);
   activeCommands.set(tabId, (activeCommands.get(tabId) ?? 0) + 1);
+  const busyEntry = ENGINE_ROLE ? { id: req.id, tabId } : null;
+  if (busyEntry) {
+    busyDispatches.push(busyEntry);
+    reportHeld();
+  }
   try {
     if (ACTION_KINDS.has(c.kind)) {
-      return await runWithSettle(req, () => dispatchInner(req));
+      const out = await runWithSettle(req, () => dispatchInner(req));
+      return c.shared ? await checkTextTaken(tabId, c, out) : out;
     }
     return await dispatchInner(req);
   } finally {
@@ -561,7 +624,93 @@ async function dispatch(req) {
     if (n <= 0) activeCommands.delete(tabId);
     else activeCommands.set(tabId, n);
     lastCommandDoneAt.set(tabId, Date.now());
+    if (busyEntry) {
+      const i = busyDispatches.indexOf(busyEntry);
+      if (i >= 0) busyDispatches.splice(i, 1);
+      reportHeld();
+    }
   }
+}
+
+// ─── shared focus (engine role) ─────────────────────────────────────
+//
+// On a page the user is viewing (the host's `owner_viewing`), an agent input
+// action never moves where the user's typing goes and never overwrites text
+// they typed. The page-side half lives in inject/helpers.js ("shared focus");
+// this half reads the viewed state at action start (dispatch), brackets the
+// trusted CDP actions with `shared_begin`/`shared_end`, and re-reads typed
+// text after the settle so a page that ignored it never reads as success.
+// Navigation clears the page-side state (a new document, a new isolated
+// world).
+const SHARED_FOCUS_KINDS = new Set([
+  "click",
+  "click_xy",
+  "draw",
+  "type",
+  "select_option",
+  "upload",
+  "press_key",
+  "drag",
+  "drop",
+  "clipboard",
+]);
+
+/**
+ * After a typed action and its settle: where the user's focus was put back
+ * around it, the field must show the text, or the call fails `not_taken`.
+ */
+async function checkTextTaken(tabId, c, out) {
+  if (!out || typeof out !== "object" || !out.shared) return out;
+  const { shared, ...rest } = out;
+  if (c.kind !== "type" || !shared.restored) return rest;
+  let after = null;
+  try {
+    const r = await runHelper(tabId, "read_text", { ref: c.ref });
+    if (r && typeof r.text === "string") after = r.text;
+  } catch {}
+  if (!textTaken({ before: shared.before ?? "", after, text: c.text, append: c.append }))
+    throw sharedFocusError(NOT_TAKEN);
+  return rest;
+}
+
+/**
+ * Run a trusted (CDP) action between `shared_begin` and `shared_end` in the
+ * top frame: the user's focus is saved before and always restored after.
+ * Every engine-role trusted action is bracketed, viewed or not (`c.shared` is
+ * set for all of them): unviewed, begin saves nothing and only marks the
+ * agent as acting, so trusted pointer/key events outside a bracket are the
+ * user's (helpers.js clears its claim on the field they took). The
+ * input spans several tasks, so a key the user presses meanwhile can land in
+ * the agent's target — accepted, and said in the tool text.
+ */
+async function withSharedFocus(tabId, c, begin, act) {
+  if (!c.shared) return act();
+  await runHelper(tabId, "shared_begin", { shared: c.shared, ...begin });
+  try {
+    return await act();
+  } finally {
+    await endSharedFocus(tabId, {});
+  }
+}
+
+async function endSharedFocus(tabId, opts) {
+  try {
+    await runHelper(tabId, "shared_end", opts);
+  } catch (e) {
+    // The page navigated or closed mid-action: its state went with it.
+    console.error(`[browser-bg] shared_end on tab ${tabId}:`, e?.message ?? e);
+  }
+}
+
+/**
+ * Typing into a cross-origin frame (an `fN:` ref) runs in that frame's own
+ * world, which cannot see or restore the user's focus in the page around it:
+ * refused while the user has a focus there.
+ */
+async function refuseFrameTypingWhileUserTypes(tabId, c) {
+  if (!c.shared?.viewed || parseFrameRef(c.ref).frameN === 0) return;
+  const r = await runHelper(tabId, "user_focus", { shared: c.shared });
+  if (r?.present) throw sharedFocusError(USER_TYPING_ELSEWHERE);
 }
 
 // ─── settle observer ────────────────────────────────────────────────
@@ -868,10 +1017,15 @@ async function dispatchInner(req) {
     case "click":
       return runHelper(tabId, "click", c);
     case "click_xy":
-      return dispatchTrustedClick(tabId, c.x, c.y, c);
+      return withSharedFocus(tabId, c, {}, () =>
+        dispatchTrustedClick(tabId, c.x, c.y, c),
+      );
     case "draw":
-      return dispatchTrustedStroke(tabId, c.points, c);
+      return withSharedFocus(tabId, c, {}, () =>
+        dispatchTrustedStroke(tabId, c.points, c),
+      );
     case "type":
+      await refuseFrameTypingWhileUserTypes(tabId, c);
       return c.trusted
         ? dispatchTrustedType(tabId, c)
         : runHelper(tabId, "type", c);
@@ -892,7 +1046,9 @@ async function dispatchInner(req) {
       return runHelper(tabId, "drop", c);
     case "press_key":
       return c.trusted
-        ? dispatchTrustedKey(tabId, c.key, c.modifiers)
+        ? withSharedFocus(tabId, c, { key: true }, () =>
+            dispatchTrustedKey(tabId, c.key, c.modifiers),
+          )
         : runHelper(tabId, "press_key", c);
     case "evaluate":
       return runEvaluate(tabId, c.expression, c.timeout);
@@ -1350,9 +1506,12 @@ async function doSnapshotCapture(tabId, opts) {
     const result = {};
     if (opts.withTree) {
       await ensureHelpers(tabId);
+      // Engine role: the walk also starts the page's watch for the user's
+      // typing and marks what they typed so far as seen by the agent.
       const [exec] = await chrome.scripting.executeScript({
         target: { tabId, allFrames: false },
-        func: () => globalThis.__mcpA11y?.(),
+        func: (o) => globalThis.__mcpA11y?.(o),
+        args: [{ shared: ENGINE_ROLE }],
       });
       const tree = exec?.result ?? { role: "WebArea", children: [], depth: 0 };
       result.tree = tree;
@@ -1508,7 +1667,8 @@ async function descendCrossOriginFrames(tabId, mainTree) {
         await ensureHelpers(tabId, f.frameId);
         const [exec] = await chrome.scripting.executeScript({
           target: { tabId, frameIds: [f.frameId] },
-          func: () => globalThis.__mcpA11y?.(),
+          func: (o) => globalThis.__mcpA11y?.(o),
+          args: [{ shared: ENGINE_ROLE }],
         });
         sub = exec?.result;
       } catch (e) {
@@ -2393,15 +2553,28 @@ async function dispatchTrustedKey(tabId, key, modifierNames) {
 // send button, and making the content editable/removable. Focus + selection is
 // prepped in the content script (focus_ref); insertText replaces the selection
 // (clear when !append) or inserts at the caret (append).
+//
+// On a shared page focus_ref is also the action's `shared_begin` (refusals,
+// the user's focus saved) and `shared_end` always follows in the same frame,
+// putting the user's focus back once the insert is dispatched.
 async function dispatchTrustedType(tabId, c) {
   await ensureFocusEmulated(tabId);
-  const focused = await runHelper(tabId, "focus_ref", {
-    ref: c.ref,
-    append: c.append,
-  });
-  if (focused && focused.error) return focused;
-  await sendDebuggerCommand(tabId, "Input.insertText", { text: c.text });
-  return { typed: c.text, trusted: true };
+  let focused;
+  try {
+    focused = await runHelper(tabId, "focus_ref", {
+      ref: c.ref,
+      append: c.append,
+      ...(c.shared ? { shared: c.shared } : {}),
+    });
+    if (focused && focused.error) return focused;
+    await sendDebuggerCommand(tabId, "Input.insertText", { text: c.text });
+  } finally {
+    if (c.shared) await endSharedFocus(tabId, { ref: c.ref });
+  }
+  const out = /** @type {any} */ ({ typed: c.text, trusted: true });
+  if (focused?.shared?.saved)
+    out.shared = { restored: true, before: focused.shared.before };
+  return out;
 }
 
 async function dispatchTrustedStroke(tabId, points, opts) {
@@ -2719,7 +2892,10 @@ async function runHelper(tabId, kind, opts) {
     func: (k, o) => globalThis.__mcpAct(k, o),
     args: [kind, routedOpts],
   });
-  return result?.result;
+  const out = result?.result;
+  // A shared-focus refusal from the page (user_typing_here, user_text_unseen).
+  if (out && typeof out.refuse === "string") throw sharedFocusError(out.refuse);
+  return out;
 }
 
 // Read-only liveness probe — resolves a single ref against the page-side ref
@@ -2782,6 +2958,7 @@ async function applyIndicatorState(tabId, state) {
     // lease stands, leaseAttach records the blocked state for the agent.
     void leaseAttach(tabId);
   }
+  reportHeld();
   await Promise.allSettled([
     pushIndicatorToPage(tabId, state),
     updateTabGroup(tabId, state),
@@ -3011,10 +3188,22 @@ async function runWaitForCondition(tabId, c) {
 // Both first assert focus-emulation: a backgrounded tab must read as focused for
 // either op to succeed (the no-window-raise rendering aid, invariant #27).
 
-async function clipboardRead(tabId) {
+async function clipboardRead(tabId, shared) {
+  // Engine role: the paste targets are focused inside the helpers' `around`,
+  // which puts the user's focus back in this same task on a viewed page.
+  if (shared) await ensureHelpers(tabId);
   const [{ result } = {}] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: () => {
+    func: (sharedOpts) => {
+      const around = sharedOpts && globalThis.__mcpShared?.around;
+      if (around) {
+        let res;
+        around({ shared: sharedOpts }, () => {
+          res = read();
+        });
+        return res;
+      }
+      return read();
       function pasteInto(el) {
         el.style.position = "fixed";
         el.style.left = "-9999px";
@@ -3025,17 +3214,20 @@ async function clipboardRead(tabId) {
           document.execCommand("paste");
         } catch (e) {}
       }
-      const ta = document.createElement("textarea");
-      pasteInto(ta);
-      const text = ta.value;
-      ta.remove();
-      const ce = document.createElement("div");
-      ce.contentEditable = "true";
-      pasteInto(ce);
-      const html = ce.innerHTML;
-      ce.remove();
-      return { text, html };
+      function read() {
+        const ta = document.createElement("textarea");
+        pasteInto(ta);
+        const text = ta.value;
+        ta.remove();
+        const ce = document.createElement("div");
+        ce.contentEditable = "true";
+        pasteInto(ce);
+        const html = ce.innerHTML;
+        ce.remove();
+        return { text, html };
+      }
     },
+    args: [shared ?? null],
   });
   return result ?? { text: "", html: "" };
 }
@@ -3088,7 +3280,7 @@ async function clipboardWrite(tabId, text, html) {
 async function runClipboard(tabId, c) {
   await ensureFocusEmulated(tabId);
   if (c.op === "write") return clipboardWrite(tabId, c.text, c.html);
-  return clipboardRead(tabId);
+  return clipboardRead(tabId, c.shared);
 }
 
 async function runEvaluate(tabId, expression, timeout) {
@@ -3362,6 +3554,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
   attached.delete(tabId);
   if (visible) send({ type: "tab_closed", tabId });
+  if (visible) reportHeld();
 });
 chrome.tabs.onAttached.addListener((tabId) => {
   const state = indicatorState.get(tabId);
@@ -3462,6 +3655,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 const enginePopups = createPopupTracker({
   isClaimable: (tabId) => guard.tabAllowed(tabId),
   isHeld: isLeasedTab,
+  openerOf: (tabId) => guard.openerTabOf(tabId),
   report: (openerTabId, tabId) => void reportEnginePopup(openerTabId, tabId),
 });
 
@@ -3492,11 +3686,15 @@ async function reportEnginePopup(openerTabId, tabId) {
 }
 
 function engineTabCreated(tab) {
-  // Not adopted yet: ask the host once; the change hook reports it when it is.
-  if (enginePopups.created(tab)) void guard.refresh();
+  // Only the host's `opened_from` makes it a pop-up; when not yet adopted,
+  // the change hook reports it once the host's payload adds it.
+  enginePopups.created(tab);
+  // A page the host just opened for this agent may be waiting for its tab.
+  guard.tabAppeared();
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (ENGINE_ROLE) guard.tabAppeared();
   if (info.status === "loading") indicatorInjected.delete(tabId);
   if (info.status === "complete") {
     const state = indicatorState.get(tabId);
@@ -3535,26 +3733,57 @@ async function emitInitialTabs() {
   }
 }
 
-// Engine role: read host.json (no-store) for the relay port and identity,
-// retrying every 500 ms until it is readable, then start the guard's
-// fail-closed fetch loop and dial the host relay.
-async function startEngineRole() {
-  for (;;) {
-    try {
-      const host = await guard.readHost();
-      hostRelay = { relayPort: host.relayPort, hostBrowserId: host.hostBrowserId };
-      break;
-    } catch (e) {
-      console.error("[browser-bg] host.json not readable yet:", e?.message ?? e);
-      await new Promise((r) => setTimeout(r, 500));
-    }
+// Startup: host.json is read once (no-store) to decide what this copy is
+// (resolveStartup). The host writes it before loading its copy, so there is
+// nothing to wait for: engine role with it → fetch the claimable set and dial
+// the host relay; neither → the user's Chrome, as always; one without the
+// other → a torn copy that refuses to serve and never connects at all.
+async function start() {
+  const s = await resolveStartup({
+    engineRole: ENGINE_ROLE,
+    fetchFn: (...a) => fetch(...a),
+    hostUrl: chrome.runtime.getURL("host.json"),
+  });
+  if (s.mode === "refused") return refuseToServe(s.reason);
+  if (s.mode === "engine") {
+    hostRelay = { relayPort: s.host.relayPort, hostBrowserId: s.host.hostBrowserId };
+    if (s.host.heldPath)
+      heldReporter = createHeldReporter({
+        post: (body) =>
+          guard.hostFetch("heldPath", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+      });
+    void guard.start();
   }
-  void guard.start();
   connect();
 }
 
-if (ENGINE_ROLE) {
-  void startEngineRole();
-} else {
-  void connect();
+/** A torn copy: say why through the status path and never connect. */
+function refuseToServe(reason) {
+  refusedReason = reason;
+  console.error(`[browser-bg] refusing to serve: ${reason}`);
+  if (ENGINE_ROLE) {
+    guard.refuse(reason);
+    return;
+  }
+  // Not engine role, so the engine status object was never defined: the
+  // host reads the refusal here instead (no build marker, nothing to push).
+  const refused = () => Promise.reject(new Error(`refusing to serve: ${reason}`));
+  globalThis.__browserAutomationHost = {
+    build: null,
+    update: refused,
+    refresh: refused,
+    status: () => ({
+      role: "off",
+      state: "refused",
+      reason,
+      build: null,
+      manifestVersion: chrome.runtime.getManifest().version,
+    }),
+  };
 }
+
+void start();

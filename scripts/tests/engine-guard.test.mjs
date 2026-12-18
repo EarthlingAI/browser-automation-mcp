@@ -33,7 +33,7 @@ function makeEnv({ targets = [], claimable = null, ownerInput = {}, tokens = ["t
   let set = claimable ?? [];
   let owner = ownerInput;
   let tokenIdx = 0;
-  const timers = [];
+  let openedFrom = undefined;
   const chromeApi = {
     debugger: {
       getTargets: async () => targets.map(([tabId, id]) => ({ type: "page", tabId, id })),
@@ -56,7 +56,7 @@ function makeEnv({ targets = [], claimable = null, ownerInput = {}, tokens = ["t
     return {
       ok: true,
       status: 200,
-      json: async () => ({ targets: set, owner_input: owner }),
+      json: async () => ({ targets: set, owner_input: owner, ...(openedFrom ? { opened_from: openedFrom } : {}) }),
       text: async () => "",
     };
   };
@@ -65,16 +65,12 @@ function makeEnv({ targets = [], claimable = null, ownerInput = {}, tokens = ["t
     chromeApi,
     fetchFn,
     hostUrl: "host.json",
-    retryMs: 500,
-    setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length),
-    clearTimer: () => {},
   });
   return {
     guard,
     chromeApi,
     calls,
-    timers,
-    bringUp: (s, o = {}) => ((engineUp = true), (set = s), (owner = o)),
+    bringUp: (s, o = {}, of = undefined) => ((engineUp = true), (set = s), (owner = o), (openedFrom = of)),
     takeDown: () => (engineUp = false),
   };
 }
@@ -113,24 +109,39 @@ test("cold start is unconfirmed: tab, cookie and list paths refuse with engine_u
   assert.throws(() => guard.assertConfirmed("cookies"), (err) => err.code === G.ENGINE_UNCONFIRMED);
 });
 
-test("engine unreachable keeps refusing and retries every 500 ms with a clear reason", async () => {
+test("engine unreachable keeps refusing with a clear reason and sets no timer; the next signal fetches again", async () => {
   const env = makeEnv({ targets: [[1, "A"]] });
   await env.guard.start();
   assert.equal(env.guard.status().state, "unconfirmed");
   assert.match(env.guard.status().reason, /host application is not reachable/);
-  assert.equal(env.timers.length, 1);
-  assert.equal(env.timers[0].ms, 500);
-  // Second failed attempt schedules another retry.
-  await env.timers[0].fn();
-  assert.equal(env.timers.length, 2);
   const e = await refusal(env.guard.assertTab(1, "snapshot"));
   assert.equal(e.code, G.ENGINE_UNCONFIRMED);
   assert.match(e.message, /not reachable/);
-  // Engine comes up → the next retry confirms.
+  // No retry by itself: nothing is fetched until a signal (relay open,
+  // keep-alive alarm, a command needing the set) asks again.
+  const fetchesBefore = env.calls.fetch.length;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env.calls.fetch.length, fetchesBefore, "no fetch without a signal");
+  // Concurrent signals share one fetch.
   env.bringUp(["A"]);
-  await env.timers[1].fn();
+  const hostCalls = () => env.calls.fetch.filter((c) => c.url !== "host.json").length;
+  const before = hostCalls();
+  await Promise.all([env.guard.refreshIfUnconfirmed(), env.guard.refreshIfUnconfirmed(), env.guard.refresh()]);
+  assert.equal(hostCalls() - before, 1, "one shared fetch");
   assert.equal(env.guard.status().state, "confirmed");
   await env.guard.assertTab(1, "snapshot");
+  // Confirmed: the signals fetch nothing more.
+  await env.guard.refreshIfUnconfirmed();
+  assert.equal(hostCalls() - before, 1);
+});
+
+test("a push confirms an unconfirmed guard without any fetch", async () => {
+  const env = makeEnv({ targets: [[1, "A"]] });
+  await env.guard.start(); // host down: unconfirmed
+  await env.guard.update({ targets: ["A"], owner_input: {}, launch: "L", seq: 1 });
+  assert.equal(env.guard.status().state, "confirmed");
+  assert.equal(env.guard.launch(), "L");
+  await env.guard.assertTab(1, "click");
 });
 
 test("host.json (token + endpoints) is read with no-store on every host call; token sent as Bearer", async () => {
@@ -223,8 +234,33 @@ test("a page the engine just opened is mapped on demand", async () => {
   await env.guard.start();
   targets.push([7, "NEW"]);
   env.bringUp(["A", "NEW"]);
-  assert.equal(await env.guard.tabOfTarget("NEW", 1000), 7);
+  assert.equal(await env.guard.tabOfTarget("NEW"), 7);
   await env.guard.assertTab(7, "click");
+});
+
+test("tabOfTarget waits for the tab to appear (no timer): a new tab's re-map or the host's push answers it", async () => {
+  const targets = [[1, "A"]];
+  const env = makeEnv({ targets, claimable: ["A"] });
+  await env.guard.start();
+  // Claimable but its tab is not known to the browser yet.
+  env.bringUp(["A", "NEW"]);
+  let got = null;
+  const p = env.guard.tabOfTarget("NEW").then((t) => (got = t));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(got, null, "still waiting, nothing polled");
+  // The tab appears (chrome.tabs.onCreated → tabAppeared re-reads the targets).
+  targets.push([8, "NEW"]);
+  env.guard.tabAppeared();
+  assert.equal(await p, 8);
+  // Not claimable yet when asked: the host's later push adds it.
+  targets.push([9, "LATER"]);
+  env.takeDown();
+  let got2 = null;
+  const p2 = env.guard.tabOfTarget("LATER").then((t) => (got2 = t));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(got2, null);
+  await env.guard.update({ targets: ["A", "NEW", "LATER"], owner_input: {} });
+  assert.equal(await p2, 9);
 });
 
 test("hostFetch substitutes {target_id} into showPath", async () => {
@@ -247,56 +283,67 @@ test("validateHostConfig requires every host.json field", () => {
   assert.throws(() => G.validateHostConfig({ ...HOST, token: "t", showPath: "/show" }), /target_id/);
 });
 
-// Pop-ups in the engine role are reported only once claimable. The tracker is
-// driven by the guard's own change hook, as in the worker.
+// Pop-ups in the engine role: only a tab the host names in `opened_from`, with
+// a held opener, is one. The tracker is driven by the guard's change hook, as
+// in the worker.
 function popupEnv({ targets, claimable, held = [1] }) {
   const env = makeEnv({ targets, claimable });
   const reports = [];
   const popups = G.createPopupTracker({
     isClaimable: (id) => env.guard.tabAllowed(id),
     isHeld: (id) => held.includes(id),
+    openerOf: (id) => env.guard.openerTabOf(id),
     report: (opener, tabId) => reports.push({ opener, tabId, claimable: env.guard.tabAllowed(tabId) }),
   });
   env.guard.onChange((d) => popups.changed(d));
   return { ...env, popups, reports };
 }
 
-test("popup: a tab the host keeps for itself is never reported, even with a held opener", async () => {
+test("popup: a second agent page is not a pop-up, whatever Chrome says its opener is", async () => {
   const targets = [[1, "A"]];
   const env = popupEnv({ targets, claimable: ["A"] });
   await env.guard.start();
-  targets.push([9, "WATCH"]);
-  assert.equal(env.popups.created({ id: 9, openerTabId: 1 }), true, "awaits adoption");
-  await env.guard.refresh(); // host answers: WATCH is not claimable
-  await env.guard.update({ targets: ["A"], owner_input: {} });
+  // The host opened a second page for the agent; Chrome set openerTabId to
+  // the active (held) tab. No opened_from → not a pop-up.
+  targets.push([5, "B"]);
+  env.popups.created({ id: 5, openerTabId: 1 });
+  await env.guard.update({ targets: ["A", "B"], owner_input: {} });
+  assert.equal(env.guard.tabAllowed(5), true);
+  assert.equal(env.guard.openerTabOf(5), null);
   assert.deepEqual(env.reports, []);
-  // Its close is forgotten without a report.
-  env.popups.forget(9);
-  await env.guard.update({ targets: ["A", "WATCH"], owner_input: {} });
-  assert.deepEqual(env.reports, [], "a forgotten tab is not reported later");
-  // A tab opened by a page the agent does not hold is not tracked at all.
-  assert.equal(env.popups.created({ id: 10, openerTabId: 2 }), false);
 });
 
-test("popup: one adopted after creation is reported once, when it becomes claimable", async () => {
+test("popup: a window the host adopted with opened_from naming a held opener is reported once", async () => {
   const targets = [[1, "A"]];
   const env = popupEnv({ targets, claimable: ["A"] });
   await env.guard.start();
-  targets.push([5, "POP"]);
-  assert.equal(env.popups.created({ id: 5, openerTabId: 1 }), true);
-  assert.deepEqual(env.reports, [], "not reported before the host adopts it");
-  await env.guard.update({ targets: ["A", "POP"], owner_input: {} });
-  assert.deepEqual(env.reports, [{ opener: 1, tabId: 5, claimable: true }]);
+  targets.push([6, "POP"]);
+  env.popups.created({ id: 6 }); // not adopted yet: nothing
+  assert.deepEqual(env.reports, []);
+  await env.guard.update({ targets: ["A", "POP"], owner_input: {}, opened_from: { POP: "A" } });
+  assert.deepEqual(env.reports, [{ opener: 1, tabId: 6, claimable: true }]);
+  assert.equal(env.guard.openerTabOf(6), 1);
+  // Revoked and re-adopted: still reported only once.
   await env.guard.update({ targets: ["A"], owner_input: {} });
-  await env.guard.update({ targets: ["A", "POP"], owner_input: {} });
+  await env.guard.update({ targets: ["A", "POP"], owner_input: {}, opened_from: { POP: "A" } });
   assert.equal(env.reports.length, 1, "reported once");
 });
 
-test("popup: one already claimable at creation is reported at once", async () => {
-  const env = popupEnv({ targets: [[1, "A"], [6, "POP"]], claimable: ["A", "POP"] });
+test("popup: already claimable at creation is reported at once; an unheld opener or the host's own tab never is", async () => {
+  const env = popupEnv({ targets: [[1, "A"], [2, "B"], [6, "POP"], [7, "POP2"], [9, "WATCH"]], claimable: ["A", "B"] });
   await env.guard.start();
-  assert.equal(env.popups.created({ id: 6, openerTabId: 1 }), false);
+  await env.guard.update({ targets: ["A", "B", "POP", "POP2"], owner_input: {}, opened_from: { POP: "A", POP2: "B", WATCH: "A" } });
+  // POP was reported by the change hook as it was adopted; creation adds nothing.
+  env.popups.created({ id: 6, openerTabId: 1 });
   assert.deepEqual(env.reports, [{ opener: 1, tabId: 6, claimable: true }]);
+  // POP2's opener (tab 2) is not held by this agent.
+  env.popups.created({ id: 7, openerTabId: 2 });
+  // WATCH is named but not claimable: the host keeps it for itself.
+  env.popups.created({ id: 9, openerTabId: 1 });
+  assert.equal(env.guard.openerTabOf(9), null);
+  assert.equal(env.reports.length, 1);
+  // A forgotten (closed) tab is not reported later.
+  env.popups.forget(6);
 });
 
 // ─── confirmation robustness + diagnostics ──────────────────────────
@@ -651,4 +698,164 @@ test("hold: the user's own Chrome (no role) never waits", async () => {
   const guard = G.createEngineGuard({ role: {}, chromeApi: {}, fetchFn: async () => assert.fail("no fetch"), hostUrl: "x" });
   assert.equal(await guard.waitForUserRelease(1, { onWait: () => assert.fail("must not wait") }), null);
   assert.equal(guard.userHolding(1), false);
+});
+
+// ─── shared focus: pages the user is viewing ─────────────────────────
+
+test("viewing: owner_viewing marks claimable pages with a live view; replaced whole, ordered, absent = nobody", async () => {
+  const { guard, answer } = makeOrderedEnv([[1, "A"], [2, "B"], [3, "C"]]);
+  const first = guard.start();
+  await answer({ targets: ["A", "B"], owner_input: {}, owner_viewing: ["A", "C"], launch: "L", seq: 1 });
+  await first;
+  assert.equal(guard.userViewing(1), true);
+  assert.equal(guard.userViewing(2), false);
+  assert.equal(guard.userViewing(3), false, "a page outside the set is never viewed");
+  assert.deepEqual(guard.status().viewingTargets, ["A"]);
+  await guard.update({ targets: ["A", "B"], owner_input: {}, owner_viewing: ["B"], launch: "L", seq: 3 });
+  assert.equal(guard.userViewing(1), false, "replaced whole");
+  assert.equal(guard.userViewing(2), true);
+  await guard.update({ targets: ["A", "B"], owner_input: {}, owner_viewing: ["A"], launch: "L", seq: 2 });
+  assert.equal(guard.userViewing(1), false, "an older payload is not applied");
+  assert.equal(guard.userViewing(2), true);
+  await guard.update({ targets: ["A", "B"], owner_input: {}, launch: "L", seq: 4 });
+  assert.equal(guard.userViewing(2), false, "no field (an older host) = nobody viewing");
+});
+
+test("viewing: the user's own Chrome (no role) is never viewed", () => {
+  const guard = G.createEngineGuard({ role: {}, chromeApi: {}, fetchFn: async () => assert.fail("no fetch"), hostUrl: "x" });
+  assert.equal(guard.userViewing(1), false);
+});
+
+test("shared focus: refusals carry their stable kind and plain message", () => {
+  const here = G.sharedFocusError(G.USER_TYPING_HERE);
+  assert.equal(here.code, "user_typing_here");
+  assert.equal(here.message, "The user is typing in this field; use another field or ask them.");
+  const unseen = G.sharedFocusError(G.USER_TEXT_UNSEEN);
+  assert.equal(unseen.code, "user_text_unseen");
+  assert.equal(
+    unseen.message,
+    "The user has typed in this field since your last snapshot; take a snapshot to see it before replacing it.",
+  );
+  const notTaken = G.sharedFocusError(G.NOT_TAKEN);
+  assert.equal(notTaken.code, "not_taken");
+  assert.match(notTaken.message, /did not take the text while the user was using another field/);
+  assert.equal(G.sharedFocusError(G.USER_TYPING_ELSEWHERE).code, "user_typing_elsewhere");
+});
+
+test("shared focus: textTaken allows masks and formatting but never an unchanged or emptied field", () => {
+  assert.equal(G.textTaken({ before: "", after: "hello", text: "hello" }), true);
+  assert.equal(G.textTaken({ before: "", after: "(555) 123-4567", text: "5551234567" }), true, "a mask");
+  assert.equal(G.textTaken({ before: "ab", after: "abc", text: "c", append: true }), true);
+  assert.equal(G.textTaken({ before: "old", after: "old", text: "new" }), false, "unchanged");
+  assert.equal(G.textTaken({ before: "old", after: "", text: "new" }), false, "emptied");
+  assert.equal(G.textTaken({ before: "x", after: null, text: "new" }), false, "could not be read back");
+  assert.equal(G.textTaken({ before: "old", after: "", text: "" }), true, "clearing with empty text");
+});
+
+// ─── startup: a torn copy refuses to serve ──────────────────────────
+
+test("startup: role and host.json decide the mode; a torn copy refuses and never serves as Chrome", async () => {
+  const valid = { ...HOST, token: "t" };
+  const present = (body) => async () => ({ ok: true, status: 200, json: async () => body });
+  const missing = async () => {
+    throw new TypeError("Failed to fetch");
+  };
+  // The user's Chrome: stub role, no host.json.
+  assert.deepEqual(await G.resolveStartup({ engineRole: false, fetchFn: missing, hostUrl: "h" }), { mode: "chrome" });
+  assert.deepEqual(
+    await G.resolveStartup({ engineRole: false, fetchFn: async () => ({ ok: false, status: 404 }), hostUrl: "h" }),
+    { mode: "chrome" },
+  );
+  // A host's copy: engine role and a valid host.json.
+  const eng = await G.resolveStartup({ engineRole: true, fetchFn: present(valid), hostUrl: "h" });
+  assert.equal(eng.mode, "engine");
+  assert.equal(eng.host.relayPort, 40123);
+  // Stub role but a host.json: torn, refused — never the Chrome role.
+  const stub = await G.resolveStartup({ engineRole: false, fetchFn: present(valid), hostUrl: "h" });
+  assert.equal(stub.mode, "refused");
+  assert.match(stub.reason, /role file does not say engine/);
+  assert.match(stub.reason, /will not connect as the user's Chrome/);
+  // Engine role, host.json missing or unreadable: refused.
+  const noHost = await G.resolveStartup({ engineRole: true, fetchFn: missing, hostUrl: "h" });
+  assert.equal(noHost.mode, "refused");
+  assert.match(noHost.reason, /host\.json is missing or unreadable \(Failed to fetch\)/);
+  const bad = await G.resolveStartup({ engineRole: true, fetchFn: present({ token: "t" }), hostUrl: "h" });
+  assert.equal(bad.mode, "refused");
+  assert.match(bad.reason, /host\.json is unreadable \(host\.json has no hostBrowserId\)/);
+  const notJson = await G.resolveStartup({
+    engineRole: true,
+    fetchFn: async () => ({ ok: true, json: async () => JSON.parse("{") }),
+    hostUrl: "h",
+  });
+  assert.equal(notJson.mode, "refused");
+});
+
+test("startup: a refused engine guard refuses everything, pushes included, and says why in status", async () => {
+  const env = makeEnv({ targets: [[1, "A"]], claimable: ["A"] });
+  env.guard.refuse("torn copy: host.json is missing");
+  const st = env.guard.status();
+  assert.equal(st.state, "refused");
+  assert.equal(st.reason, "torn copy: host.json is missing");
+  await assert.rejects(env.guard.update({ targets: ["A"], owner_input: {} }), /refuses to serve: torn copy/);
+  assert.equal(await env.guard.refresh(), undefined);
+  assert.equal(env.calls.fetch.length, 0, "a refused worker never asks the host");
+  assert.equal(env.guard.status().state, "refused");
+  const e = await refusal(env.guard.assertTab(1, "click"));
+  assert.match(e.message, /refuses to serve/);
+  assert.equal(env.guard.tabAllowed(1), false);
+});
+
+// ─── held/busy report ────────────────────────────────────────────────
+
+test("held report: coalesced without a timer, seq rising across worker restarts, failure retried only on change", async () => {
+  const posts = [];
+  let finish = [];
+  let fail = false;
+  const post = (body) =>
+    new Promise((resolve, reject) => {
+      posts.push(body);
+      finish.push(() => (fail ? reject(new Error("host down")) : resolve({ applied: true })));
+    });
+  const flush = async () => {
+    const f = finish;
+    finish = [];
+    for (const fn of f) fn();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  let clock = 1000;
+  const r = G.createHeldReporter({ post, now: () => clock });
+  // No launch yet (before any payload carried one): nothing is sent.
+  r.update({ launch: null, held: ["T1"], busy: null });
+  assert.equal(posts.length, 0);
+  r.update({ launch: "L", held: ["T1"], busy: null });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0], { launch: "L", seq: 1000, held: ["T1"], busy: null });
+  // A burst while that POST is in flight: only the latest state goes, after it completes.
+  r.update({ launch: "L", held: ["T1"], busy: "T1" });
+  r.update({ launch: "L", held: ["T2", "T1"], busy: "T2" });
+  assert.equal(posts.length, 1, "one POST at a time");
+  await flush();
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], { launch: "L", seq: 1001, held: ["T1", "T2"], busy: "T2" });
+  await flush();
+  // The same state again sends nothing.
+  r.update({ launch: "L", held: ["T2", "T1"], busy: "T2" });
+  assert.equal(posts.length, 2);
+  // A failed POST is not retried by itself…
+  fail = true;
+  r.update({ launch: "L", held: ["T1"], busy: null });
+  assert.equal(posts.length, 3);
+  await flush();
+  r.update({ launch: "L", held: ["T1"], busy: null });
+  assert.equal(posts.length, 3, "unchanged state after a failure waits for a change");
+  // …the next change sends the then-current state.
+  fail = false;
+  r.update({ launch: "L", held: [], busy: null });
+  assert.equal(posts.length, 4);
+  await flush();
+  // A restarted worker (fresh reporter) in the same launch still rises: seq comes from the clock.
+  clock = 5000;
+  const again = G.createHeldReporter({ post, now: () => clock });
+  again.update({ launch: "L", held: ["T9"], busy: null });
+  assert.ok(posts.at(-1).seq > posts[3].seq);
 });

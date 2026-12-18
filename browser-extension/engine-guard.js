@@ -12,8 +12,10 @@
  *
  * FAIL CLOSED: at every worker start the guard is "unconfirmed" and refuses
  * every command that touches a tab, cookies, fetch or the network log until
- * the set is fetched; with the host unreachable it keeps refusing and retries
- * every 500 ms. A gate at the command dispatcher is not enough — event-driven
+ * the set is fetched; with the host unreachable it keeps refusing, and
+ * fetches again on the next signal (relay socket open, keep-alive alarm, a
+ * command needing the set) or applies the host's next push — no retry
+ * timer. A torn copy (see resolveStartup) is "refused" for good. A gate at the command dispatcher is not enough — event-driven
  * paths (debugger re-attach on detach / navigation, the popup net, the
  * network log) bypass it — so the chrome APIs that touch a tab are wrapped
  * too (`wrapChromeApis`).
@@ -30,6 +32,52 @@ export const NOT_AGENT_PAGE = "not_agent_page";
 export const NOT_AGENT_ORIGIN = "not_agent_origin";
 /** A wait on the user's held input was ended by the call's deadline (daemon cancel). */
 export const USER_HELD = "user_held";
+
+// ─── shared focus on pages the user is viewing ────────────────────
+//
+// On a page in `owner_viewing` the user types through the host's viewer into
+// the page's real focus. An agent input action there never moves where that
+// typing goes and never overwrites text the user typed (helpers.js keeps the
+// page-side state; background.js wires the actions). These are its outcomes.
+/** The action's target is the field the user is typing in. */
+export const USER_TYPING_HERE = "user_typing_here";
+/** A replace on a field the user typed into after the agent's last snapshot. */
+export const USER_TEXT_UNSEEN = "user_text_unseen";
+/** The page did not take the agent's text while the user's focus was kept. */
+export const NOT_TAKEN = "not_taken";
+/** Typing into an embedded cross-origin frame while the user has focus elsewhere. */
+export const USER_TYPING_ELSEWHERE = "user_typing_elsewhere";
+
+export const SHARED_FOCUS_MESSAGES = {
+  [USER_TYPING_HERE]: "The user is typing in this field; use another field or ask them.",
+  [USER_TEXT_UNSEEN]:
+    "The user has typed in this field since your last snapshot; take a snapshot to see it before replacing it.",
+  [NOT_TAKEN]:
+    "The page did not take the text while the user was using another field. Take a snapshot to see the field, then type again (trusted:true if the page ignores ordinary typing), or ask the user.",
+  [USER_TYPING_ELSEWHERE]:
+    "The user is typing elsewhere on this page, and this field is inside an embedded frame that cannot be typed into without taking their typing; use a field outside the frame or ask the user.",
+};
+
+/** The refusal or failure for a shared-focus outcome kind. */
+export function sharedFocusError(kind) {
+  return guardError(kind, SHARED_FOCUS_MESSAGES[kind] ?? String(kind));
+}
+
+/**
+ * Did the page take typed text? Read back after the action and its settle, on
+ * a viewed page where the user's focus was restored around it. Masks and
+ * formatting are allowed (the value need not equal the text), but non-empty
+ * text must have changed the field and must not have left it empty.
+ * @param {{before: string, after: string|null, text: string, append?: boolean}} r
+ *   `after` null = the field could not be read back.
+ */
+export function textTaken({ before, after, text, append }) {
+  if (!text) return true;
+  if (typeof after !== "string") return false;
+  if (after.includes(text)) return true;
+  if (!append && after === text) return true;
+  return after !== before && after.trim() !== "";
+}
 
 // Command kinds that dispatch input to the page or move it. On an engine page
 // where the user holds a key, mouse button or touch, these wait for the
@@ -77,45 +125,170 @@ export function validateHostConfig(j) {
   if (!Number.isInteger(relayPort) || relayPort < 1 || relayPort > 65535)
     throw new Error("host.json has no valid relayPort");
   if (!j.showPath.includes("{target_id}")) throw new Error("host.json showPath lacks {target_id}");
+  // Optional (an older host has none): where the held/busy report goes.
+  if (j.heldPath !== undefined && (typeof j.heldPath !== "string" || !j.heldPath))
+    throw new Error("host.json heldPath is not a path");
   return { ...j, relayPort, baseUrl: j.baseUrl.replace(/\/+$/, "") };
 }
 
+// ─── startup: which role this copy serves, or a refusal ────────────
+
 /**
- * Engine-role pop-up reporting. A pop-up from a held tab is reported (env
- * event on the opener + popup_opened to the daemon, which leases it) only once
- * it is claimable — at creation if the host already adopted it, else when the
- * guard's change hook adds it. A tab the host keeps for itself never becomes
- * claimable and so is never reported.
+ * Decide at worker start what this copy is. Only a host writes `host.json`,
+ * and it writes it before loading its copy, so:
+ *   - role engine + a valid host.json → serve the host's browser;
+ *   - role engine, host.json missing or unreadable → a torn copy: refuse;
+ *   - no engine role, host.json present → a torn or stub copy in the host's
+ *     browser: refuse — it must never connect as the user's Chrome;
+ *   - no engine role, no host.json → the user's Chrome, as always.
+ * Read once, with no-store. Never throws.
+ *
+ * @returns {Promise<{mode:"chrome"} | {mode:"engine", host:object} | {mode:"refused", reason:string}>}
+ */
+export async function resolveStartup({ engineRole, fetchFn, hostUrl }) {
+  let res = null;
+  let failure = null;
+  try {
+    res = await fetchFn(hostUrl, { cache: "no-store" });
+  } catch (e) {
+    failure = e;
+  }
+  const present = !!res && res.ok;
+  if (!engineRole) {
+    if (!present) return { mode: "chrome" };
+    return {
+      mode: "refused",
+      reason:
+        "this copy has a host.json but its role file does not say engine, so it is a torn or stub copy of a host's extension; it will not connect as the user's Chrome. The host must write the role file and reload its copy.",
+    };
+  }
+  if (!present) {
+    const why = failure ? String(failure?.message ?? failure) : `HTTP ${res?.status ?? "?"}`;
+    return {
+      mode: "refused",
+      reason: `this copy's role is engine but its host.json is missing or unreadable (${why}); it will not connect. The host must write host.json before loading its copy.`,
+    };
+  }
+  try {
+    return { mode: "engine", host: validateHostConfig(await res.json()) };
+  } catch (e) {
+    return {
+      mode: "refused",
+      reason: `this copy's role is engine but its host.json is unreadable (${e?.message ?? e}); it will not connect. The host must write a complete host.json before loading its copy.`,
+    };
+  }
+}
+
+// ─── held/busy report to the host (engine role) ────────────────────
+
+/**
+ * Tells the host which of its pages this extension's agents hold leases on
+ * and which one an action is running on now. `post(body)` POSTs to heldPath
+ * and resolves when it completes (rejects on failure).
+ *
+ * One POST at a time: a change while one is in flight is sent, as the latest
+ * state, when it completes — bursts coalesce with no timer. A failed POST is
+ * not retried by itself; the next change sends the then-current state. A
+ * state equal to the last one sent is not sent again.
+ *
+ * `seq` rises per report within a launch and also across worker restarts in
+ * the same browser launch (the host drops a non-increasing seq), so it is
+ * taken from the clock: max(previous + 1, now()).
+ *
+ * @param {object} deps
+ * @param {(body:object)=>Promise<unknown>} deps.post
+ * @param {() => number} [deps.now]
+ */
+export function createHeldReporter({ post, now = () => Date.now() }) {
+  let latest = null; // {launch, held, busy}
+  let sentKey = null; // key of the last state the host received
+  let inFlight = false;
+  let lastSeq = 0;
+  const keyOf = (s) => JSON.stringify([s.launch, s.held, s.busy]);
+
+  function pump() {
+    if (inFlight || !latest || latest.launch == null) return;
+    const state = latest;
+    const key = keyOf(state);
+    if (key === sentKey) return;
+    lastSeq = Math.max(lastSeq + 1, Math.floor(now()));
+    inFlight = true;
+    let ok = false;
+    let sending;
+    try {
+      sending = Promise.resolve(post({ launch: state.launch, seq: lastSeq, held: state.held, busy: state.busy }));
+    } catch (e) {
+      sending = Promise.reject(e);
+    }
+    sending
+      .then(
+        () => {
+          ok = true;
+          sentKey = key;
+        },
+        (e) => console.error("[engine-guard] held report failed:", e?.message ?? e),
+      )
+      .finally(() => {
+        inFlight = false;
+        // Sent: send whatever changed meanwhile. Failed: only a change since
+        // this POST started sends again (never the same state in a loop).
+        if (ok || keyOf(latest) !== key) pump();
+      });
+  }
+
+  return {
+    /** The current state; sends it if it differs from what the host has. */
+    update({ launch, held, busy }) {
+      const next = { launch: launch ?? null, held: [...new Set(held)].sort(), busy: busy ?? null };
+      // Only a change sends: an unchanged state after a failed POST waits
+      // for the next real change.
+      if (latest && keyOf(next) === keyOf(latest)) return;
+      latest = next;
+      pump();
+    },
+    status: () => ({ seq: lastSeq || null, inFlight }),
+  };
+}
+
+/**
+ * Engine-role pop-up reporting. A tab is a pop-up only when the host says so:
+ * its target is in the payload's `opened_from` ({target: opener target}),
+ * which the host sets for a window it adopted whose opener page is claimable
+ * too. Chrome's own `openerTabId` is not used: Chrome sets it to the active
+ * tab on a page the host opens for the agent, so a second agent page would
+ * read as a pop-up of the first. A pop-up whose opener this agent holds is
+ * reported (env event on the opener + popup_opened to the daemon, which
+ * leases it) once, when it is claimable and mapped to a tab — at creation if
+ * it already is, else when the guard's change hook adds it. A tab the host
+ * keeps for itself never becomes claimable and so is never reported.
  *
  * @param {object} deps
  * @param {(tabId:number)=>boolean} deps.isClaimable  guard.tabAllowed
  * @param {(tabId:number)=>boolean} deps.isHeld       Is the opener leased to this agent?
+ * @param {(tabId:number)=>number|null} deps.openerOf guard.openerTabOf (from `opened_from`)
  * @param {(openerTabId:number, tabId:number)=>void} deps.report
  */
-export function createPopupTracker({ isClaimable, isHeld, report }) {
-  const pending = new Map(); // popup tabId → opener tabId
+export function createPopupTracker({ isClaimable, isHeld, openerOf, report }) {
+  const reported = new Set(); // tabIds already reported, until the tab closes
 
-  function settle(tabId) {
-    const opener = pending.get(tabId);
-    if (opener === undefined || !isClaimable(tabId)) return;
-    pending.delete(tabId);
-    if (isHeld(opener)) report(opener, tabId);
+  function consider(tabId) {
+    if (tabId == null || reported.has(tabId) || !isClaimable(tabId)) return;
+    const opener = openerOf(tabId);
+    if (opener == null || !isHeld(opener)) return;
+    reported.add(tabId);
+    report(opener, tabId);
   }
 
   return {
-    /** A tab was created. True when it is a held tab's pop-up still awaiting adoption. */
+    /** A tab was created: report it if it is already a claimable pop-up of a held tab. */
     created(tab) {
-      if (tab?.id == null || tab.openerTabId == null || !isHeld(tab.openerTabId)) return false;
-      pending.set(tab.id, tab.openerTabId);
-      settle(tab.id);
-      return pending.has(tab.id);
+      consider(tab?.id);
     },
     /** The guard's change hook: report pop-ups that just became claimable. */
-    changed({ added = [], removed = [] }) {
-      for (const tabId of removed) pending.delete(tabId);
-      for (const tabId of added) settle(tabId);
+    changed({ added = [] }) {
+      for (const tabId of added) consider(tabId);
     },
-    forget: (tabId) => pending.delete(tabId),
+    forget: (tabId) => reported.delete(tabId),
   };
 }
 
@@ -190,21 +363,9 @@ export function createRelayDiagnostics({ max = 5, now = () => Date.now(), realm 
  * @param {object} deps.chromeApi       `chrome` (or a test double): debugger.getTargets is required.
  * @param {Function} deps.fetchFn       fetch implementation.
  * @param {string} deps.hostUrl         URL of host.json (chrome.runtime.getURL("host.json")).
- * @param {number} [deps.retryMs=500]
- * @param {Function} [deps.setTimer]    setTimeout-compatible.
- * @param {Function} [deps.clearTimer]  clearTimeout-compatible.
  * @param {() => number} [deps.now]     Clock for waitedForUserMs.
  */
-export function createEngineGuard({
-  role,
-  chromeApi,
-  fetchFn,
-  hostUrl,
-  retryMs = 500,
-  setTimer = setTimeout,
-  clearTimer = clearTimeout,
-  now = () => Date.now(),
-}) {
+export function createEngineGuard({ role, chromeApi, fetchFn, hostUrl, now = () => Date.now() }) {
   const active = !!role && role.role === "engine";
   let state = active ? "unconfirmed" : "off";
   let reason = "the host application has not been asked yet";
@@ -214,11 +375,23 @@ export function createEngineGuard({
   // not events: replaced whole from every payload, so a missed push is caught
   // up by the next one and no waiter can hang on a release already reported.
   let ownerHeld = new Set();
+  // targetIds the user has a live view of now (`owner_viewing`): same rules as
+  // owner_held — state, replaced whole from every (ordered) payload, kept only
+  // where it names a claimable target. Absent = nobody viewing (older host).
+  let ownerViewing = new Set();
+  // targetId → opener targetId, for windows the host adopted whose opener is
+  // claimable too (`opened_from`). Replaced whole from every payload. Only a
+  // target listed here is a pop-up.
+  let openedFrom = new Map();
   // Input commands waiting for the user to let go: {tabId, requestId, started, resolve, reject}.
   const holdWaiters = new Set();
   let tabToTarget = new Map(); // tabId → targetId (page targets)
   let allowedTabs = new Set(); // tabIds whose target is claimable
-  let retryTimer = null;
+  // One fetch of the claimable set at a time; callers share it.
+  let refreshing = null;
+  // tabOfTarget callers waiting for a target the host just opened to map to
+  // an allowed tab: targetId → Set<resolve>. Settled by swapAllowed.
+  const targetWaiters = new Map();
   let fetchAttempts = 0;
   let confirmedAt = null;
   // The confirm hooks run once per worker life, after the first apply that
@@ -285,6 +458,7 @@ export function createEngineGuard({
     if (!active) throw new Error("no host browser configured");
     const host = await readHost();
     let path = host[pathKey];
+    if (typeof path !== "string") throw new Error(`host.json has no ${pathKey}`);
     for (const [k, v] of Object.entries(params)) path = path.replace(`{${k}}`, encodeURIComponent(v));
     const r = await fetchFn(`${host.baseUrl}${path}`, {
       ...init,
@@ -338,6 +512,13 @@ export function createEngineGuard({
       removed: [...before].filter((t) => !after.has(t)),
     };
     if (!diff.added.length && !diff.removed.length) return { diff, reported: hookChain };
+    // A tab the host just opened for this agent has arrived: answer its opener.
+    for (const tabId of diff.added) {
+      const waiters = targetWaiters.get(tabToTarget.get(tabId));
+      if (!waiters) continue;
+      targetWaiters.delete(tabToTarget.get(tabId));
+      for (const resolve of waiters) resolve(tabId);
+    }
     hookChain = hookChain.then(async () => {
       for (const fn of changeHooks) await safe(fn, diff, "hook:change");
     });
@@ -388,6 +569,7 @@ export function createEngineGuard({
   }
 
   async function applyInner(payload, source) {
+    if (state === "refused") throw refusedError();
     // Checked and recorded synchronously, before any await, so concurrent
     // applies are ordered by their payloads, not by which finishes first.
     // An equal seq is the same state: ignored.
@@ -405,6 +587,14 @@ export function createEngineGuard({
     ownerInput = nextOwner;
     const held = Array.isArray(payload?.owner_held) ? payload.owner_held : [];
     ownerHeld = new Set(held.filter((t) => typeof t === "string"));
+    const viewing = Array.isArray(payload?.owner_viewing) ? payload.owner_viewing : [];
+    ownerViewing = new Set(viewing.filter((t) => typeof t === "string" && claimable.has(t)));
+    const of = payload?.opened_from && typeof payload.opened_from === "object" ? payload.opened_from : {};
+    const nextOpened = new Map();
+    for (const [tid, opener] of Object.entries(of)) {
+      if (typeof opener === "string" && claimable.has(tid)) nextOpened.set(tid, opener);
+    }
+    openedFrom = nextOpened;
     state = "confirmed";
     reason = "";
     if (confirmedAt == null) confirmedAt = Date.now();
@@ -446,21 +636,31 @@ export function createEngineGuard({
     }
   }
 
-  /** Fetch the claimable set. Until confirmed, failure retries every retryMs. */
-  async function refresh() {
-    if (!active) return undefined;
-    if (retryTimer) {
-      clearTimer(retryTimer);
-      retryTimer = null;
-    }
+  /**
+   * Fetch the claimable set; concurrent callers share one fetch. Never
+   * rejects. There is no retry timer: a fetch that fails while unconfirmed
+   * stays failed (fail closed) until the next signal fetches again — the
+   * worker's relay socket opening, its keep-alive alarm, or a command that
+   * needs the set (background.js) — or a host push applies the set directly.
+   */
+  function refresh() {
+    if (!active || state === "refused") return Promise.resolve(undefined);
+    if (refreshing) return refreshing;
+    refreshing = refreshOnce().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
+  }
+
+  async function refreshOnce() {
     fetchAttempts++;
     try {
       const r = await hostFetch("claimablePath");
       return await apply(await r.json(), "fetch");
     } catch (e) {
+      if (state === "refused") return undefined;
       if (state !== "confirmed") {
         reason = `the host application is not reachable: ${e?.message ?? e}`;
-        retryTimer = setTimer(() => refresh(), retryMs); // refresh never rejects
       } else {
         // Confirmed, but the host no longer answers: the held set can no
         // longer be trusted to report a release.
@@ -468,6 +668,27 @@ export function createEngineGuard({
       }
       return undefined;
     }
+  }
+
+  /** Unconfirmed: fetch the set now (shared). Confirmed or inactive: nothing. */
+  function refreshIfUnconfirmed() {
+    if (!active || state !== "unconfirmed") return Promise.resolve(undefined);
+    return refresh();
+  }
+
+  function refusedError() {
+    return guardError(ENGINE_UNCONFIRMED, `This browser's extension refuses to serve: ${reason}`);
+  }
+
+  /**
+   * A torn copy (item: startup): never serve. Terminal for this worker —
+   * every path refuses, pushes are refused, and status() says why.
+   */
+  function refuse(why) {
+    if (!active) return;
+    state = "refused";
+    reason = String(why);
+    abortHoldWaits(reason);
   }
 
   // ─── waiting on the user's held input ─────────────────────────────
@@ -530,6 +751,7 @@ export function createEngineGuard({
 
   function assertConfirmed(what) {
     if (!active) return;
+    if (state === "refused") throw refusedError();
     if (state !== "confirmed") throw unconfirmedError(what);
   }
 
@@ -586,26 +808,59 @@ export function createEngineGuard({
     return wrapped;
   }
 
-  /** Wait until a target the host just opened is claimable and mapped to a tab. */
-  async function tabOfTarget(targetId, timeoutMs = 5000) {
-    const deadline = Date.now() + timeoutMs;
-    let refreshed = false;
-    for (;;) {
-      if (!claimable.has(targetId) && !refreshed) {
-        refreshed = true;
-        await refresh();
+  function allowedTabOf(targetId) {
+    for (const [tabId, tid] of tabToTarget) if (tid === targetId && isAllowed(tabId)) return tabId;
+    return null;
+  }
+
+  /**
+   * Resolve with the tab of a target the host just opened, once it is
+   * claimable and mapped to a tab. No timer and no polling: the waiter is
+   * registered first, then the set is fetched (if the target is not in it
+   * yet) and the targets re-read once; after that it is answered by
+   * swapAllowed, when a later payload (the host's push) or a re-map run on
+   * a new tab (`tabAppeared`, from chrome.tabs.onCreated/onUpdated) adds
+   * the tab. Bounded by the command's deadline (the daemon's watchdog).
+   */
+  async function tabOfTarget(targetId) {
+    let resolveWait;
+    const waited = new Promise((r) => (resolveWait = r));
+    let waiters = targetWaiters.get(targetId);
+    if (!waiters) targetWaiters.set(targetId, (waiters = new Set()));
+    waiters.add(resolveWait);
+    const stopWaiting = () => {
+      waiters.delete(resolveWait);
+      if (!waiters.size && targetWaiters.get(targetId) === waiters) targetWaiters.delete(targetId);
+    };
+    try {
+      if (!claimable.has(targetId)) await refresh();
+      try {
+        await remap();
+      } catch {
+        /* counted in remap(); a later re-map answers */
       }
-      await remap();
-      for (const [tabId, tid] of tabToTarget) {
-        if (tid === targetId && isAllowed(tabId)) return tabId;
+      const found = allowedTabOf(targetId);
+      if (found != null) {
+        stopWaiting();
+        return found;
       }
-      if (Date.now() > deadline)
-        throw new Error(
-          "the host application opened the page but it did not become available to you in time; call browser_list_tabs to look for it",
-        );
-      await new Promise((r) => setTimer(r, 100));
-      if (!claimable.has(targetId)) refreshed = false;
+      return await waited;
+    } catch (e) {
+      stopWaiting();
+      throw e;
     }
+  }
+
+  /** A tab appeared or changed: re-read the targets if a tabOfTarget caller is waiting. */
+  function tabAppeared() {
+    if (!active || !targetWaiters.size) return;
+    remap().catch(() => {});
+  }
+
+  /** The held tab that opened this tab, per the host's `opened_from` — else null. */
+  function openerTabOf(tabId) {
+    const openerTarget = openedFrom.get(tabToTarget.get(tabId));
+    return openerTarget == null ? null : allowedTabOf(openerTarget);
   }
 
   return {
@@ -613,7 +868,11 @@ export function createEngineGuard({
     role,
     start: () => (active ? refresh() : undefined),
     refresh,
+    refreshIfUnconfirmed,
+    refuse,
     update: (payload) => apply(payload, "push"),
+    /** The newest applied payload's launch (null before one carried it). */
+    launch: () => lastLaunch,
     readHost,
     hostFetch,
     assertConfirmed,
@@ -630,10 +889,15 @@ export function createEngineGuard({
       for (const w of [...holdWaiters]) if (w.tabId === tabId) endHoldWaiter(w, notAgentPageError(tabId));
     },
     userHolding: (tabId) => active && userHolding(tabId),
+    /** Does the user have a live view of this (claimable) tab now? */
+    userViewing: (tabId) =>
+      active && state === "confirmed" && isAllowed(tabId) && ownerViewing.has(tabToTarget.get(tabId)),
     waitForUserRelease,
     abortHoldWaits,
     cancelHoldWait,
     tabOfTarget,
+    tabAppeared,
+    openerTabOf,
     wrapChromeApis,
     onChange: (fn) => changeHooks.push(fn),
     onConfirm: (fn) => confirmHooks.push(fn),
@@ -646,6 +910,7 @@ export function createEngineGuard({
       claimableTargets: [...claimable].slice(0, 20),
       allowedTabs: [...allowedTabs],
       allowedTargets: Object.fromEntries([...allowedTabs].slice(0, 20).map((t) => [t, tabToTarget.get(t) ?? null])),
+      viewingTargets: [...ownerViewing].slice(0, 20),
       fetchAttempts,
       confirmedAt,
       ...(lastSeq != null ? { launch: lastLaunch, seq: lastSeq } : {}),

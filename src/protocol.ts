@@ -245,7 +245,11 @@ export type BridgeRequest =
   | { id: string; type: "shutdown"; reason?: string }
   | { id: string; type: "fetch"; req: FetchReq }
   | { id: string; type: "cookies"; filter: CookieFilter }
-  | { id: string; type: "close_tab"; tabId: TabId }
+  /**
+   * Close a tab. Another session's tab is refused `tab_leased` (as a claim
+   * is) unless `force`, which the bridge sends only with a `reason`.
+   */
+  | { id: string; type: "close_tab"; tabId: TabId; force?: boolean; reason?: string }
   | {
       id: string;
       type: "switch_tab";
@@ -785,15 +789,22 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *       per-call deadline then fails with the user-held error and cancels the
  *       extension's wait (`cancel_user_wait`) so the input never lands after
  *       the call has failed. Wire-additive.
+ *   5 — close_tab refuses another session's tab (`tab_leased`) unless
+ *       `force` (with a reason), like switch_tab; a call that finds a browser
+ *       that just dropped waits for its reconnection (bounded by the call's
+ *       deadline) instead of the bridge resending after a sleep.
+ *       Wire-additive.
  */
-export const DAEMON_PROTOCOL_VERSION = 4;
+export const DAEMON_PROTOCOL_VERSION = 5;
 
 /**
  * The daemon protocol a bridge WITHOUT a host browser id needs. A bridge
  * replaces an older daemon only when it needs something that daemon lacks:
  * a replacement restarts the daemon every agent on this machine shares and
  * drops every session's leases. Versions 2-4 changed only host-browser
- * behaviour, so a chrome-only bridge keeps any versioned daemon. Raise this
+ * behaviour, so a chrome-only bridge keeps any versioned daemon (5's
+ * close_tab check and reconnect wait help it too, but not enough to restart
+ * every agent's daemon: it gets them when that daemon next restarts). Raise this
  * (with DAEMON_PROTOCOL_VERSION) only when a bump changes what a bridge
  * driving the user's Chrome alone depends on.
  */
