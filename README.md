@@ -227,7 +227,7 @@ Navigate the leased tab to a URL. Omit `url` to reload the current page.
 
 #### `browser_navigate_back`
 
-Go back one entry in the leased tab's history.
+Go back to the previous entry in the leased tab's history. The extension reads the history through CDP `Page.getNavigationHistory` and traverses with `Page.navigateToHistoryEntry` on the lease-held debugger session (no extra infobar), so entries the agent created without a user gesture are not skipped the way the browser's Back button (`chrome.tabs.goBack`) skips them; it crosses origins and restores from the back/forward cache like a real Back. With no earlier page — the first entry, or only the tab's initial blank page before it — it fails with `no_earlier_page` and changes nothing. If the debugger attach is blocked it falls back to `chrome.tabs.goBack`. The target choice lives in `browser-extension/history.js`.
 
 | Parameter | Type | Default      | Description     |
 | --------- | ---- | ------------ | --------------- |
@@ -622,6 +622,7 @@ browser-automation-mcp/
 │   ├── background.js         # Service worker — WS client, chrome.* glue, settle observers, screenshot resize, engine-role integration
 │   ├── engine-guard.js       # Engine-role fail-closed guard — claimable set, chrome API wrapping, host.json + host HTTP (self-contained, unit-tested)
 │   ├── engine-role.js        # Role stub (`export default {}`) — a host application overwrites it in its own copy
+│   ├── history.js            # browser_navigate_back target choice over CDP navigation history (self-contained, unit-tested)
 │   ├── inject/
 │   │   ├── helpers.js        # In-page a11y walker + interaction primitives (versioned via HELPERS_VERSION)
 │   │   └── indicator.js      # In-page "agent is acting on this tab" indicator
@@ -638,6 +639,7 @@ browser-automation-mcp/
         ├── annotations.test.mjs       # Sweep test for tool annotation policy
         ├── daemon-routing.test.mjs    # Multi-browser routing, id namespacing, reach, versioned shutdown, replaceDaemon (incl. an old-build bridge reconnecting mid-replacement), pre-version takeover with OS lookups (real daemons on ephemeral ports)
         ├── engine-guard.test.mjs      # Engine-role guard state machine (unconfirmed → confirmed, retries, refusal codes, API wrapping, host.json, user input seq, owner_viewing, text-taken check)
+        ├── history.test.mjs           # browser_navigate_back target choice (previous entry, no earlier page, initial blank page skipped)
         ├── helpers-shared-focus.test.mjs # Page-side shared focus: save/restore, virtual focus, the refusals, trusted begin/end
         ├── coerce.test.mjs            # Schema coercion (stringified numbers/booleans/arrays)
         ├── envelope.test.mjs          # toolResult / toolError envelope shape (incl. mixed image+text content)

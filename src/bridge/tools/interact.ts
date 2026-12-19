@@ -133,7 +133,8 @@ export function registerInteractTools(
     name: "browser_navigate_back",
     action: "navigate",
     title: "Navigate back in history",
-    description: "Go back one entry in the leased tab's history.",
+    description:
+      "Go back to the previous entry in the leased tab's history, including pages you navigated to yourself (unlike the browser's Back button, it never skips entries the user did not interact with). Fails with no_earlier_page, changing nothing, when there is no earlier page — the tab was opened at this page, or only its initial blank page lies before it; use browser_navigate with a URL instead.",
     annotations: ACTION_WRITE,
     schema: {
       tabId: z.coerce.number().int().optional(),

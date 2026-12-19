@@ -41,6 +41,7 @@ import {
   textTaken,
   USER_TYPING_ELSEWHERE,
 } from "./engine-guard.js";
+import { NO_EARLIER_PAGE, noEarlierPageMessage, pickBackEntry } from "./history.js";
 
 const ENGINE_ROLE = ROLE_STATIC?.role === "engine";
 // The host's build marker for its copy, if it wrote one: compiled into the
@@ -1492,9 +1493,46 @@ async function navigate(tabId, url, waitUntil, _settle) {
   };
 }
 
+// Back goes to exactly the previous history entry, chosen through CDP
+// (history.js explains why chrome.tabs.goBack skips entries the agent made).
+// Page.navigateToHistoryEntry is a browser-side traversal: it crosses origins
+// and restores from the back/forward cache like a real Back. The debugger is
+// the lease-held session (#36), so this adds no infobar of its own. If the
+// attach is blocked (attachBlocked, #48), fall back to chrome.tabs.goBack,
+// which still works on entries the user interacted with.
 async function navigateBack(tabId, _settle) {
   const t0 = Date.now();
-  await chrome.tabs.goBack(tabId);
+  let history = null;
+  try {
+    try {
+      await debuggerAttach(tabId);
+      history = await sendDebuggerCommand(tabId, "Page.getNavigationHistory");
+    } catch (e) {
+      console.error(`[browser-bg] navigate_back: CDP history unavailable for tab ${tabId}, using tabs.goBack:`, e?.message ?? e);
+    }
+    if (history) {
+      const pick = pickBackEntry(history);
+      if (pick.none) throw guardError(NO_EARLIER_PAGE, noEarlierPageMessage(pick.reason));
+      await sendDebuggerCommand(tabId, "Page.navigateToHistoryEntry", { entryId: pick.entry.id });
+      // The command returns once the traversal starts; wait for the tab to show
+      // the target URL (a back/forward-cache restore or same-document entry may
+      // never pass through "loading"), then for the document to be ready.
+      await waitForTabUrl(tabId, pick.entry.url, history.entries[history.currentIndex]?.url);
+    }
+  } finally {
+    // After the traverse, not between the two commands. Lease-aware: a no-op
+    // on a leased tab (its session is lease-owned, #36); only arms the orphan
+    // net on a non-leased one.
+    debuggerDetachLater(tabId);
+  }
+  if (!history) {
+    try {
+      await chrome.tabs.goBack(tabId);
+    } catch (e) {
+      if (/cannot find a next page/i.test(e?.message ?? "")) throw guardError(NO_EARLIER_PAGE, noEarlierPageMessage("unreadable"));
+      throw e;
+    }
+  }
   await waitForTabDomReady(tabId);
   const fresh = await chrome.tabs.get(tabId).catch(() => null);
   return {
@@ -1517,6 +1555,31 @@ function waitForTabComplete(tabId, timeoutMs = 15_000) {
       }, reject);
     };
     check();
+  });
+}
+
+// Resolve once the tab shows `url` or has left `fromUrl`, signalled by
+// tabs.onUpdated; the tab is read once after subscribing to close the race
+// with a change that landed first. The deadline is only the give-up (the
+// caller's readiness wait and result report what actually loaded).
+function waitForTabUrl(tabId, url, fromUrl, timeoutMs = 8_000) {
+  return new Promise((resolve) => {
+    let timer = null;
+    const done = () => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve(undefined);
+    };
+    const arrived = (u) => u !== undefined && (u === url || u !== fromUrl);
+    function onUpdated(id, changeInfo, tab) {
+      if (id !== tabId) return;
+      if (arrived(changeInfo.url ?? tab?.url)) done();
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    timer = setTimeout(done, timeoutMs);
+    chrome.tabs.get(tabId).then((t) => {
+      if (arrived(t.url)) done();
+    }, done);
   });
 }
 
