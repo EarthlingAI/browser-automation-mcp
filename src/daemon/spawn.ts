@@ -7,7 +7,13 @@
  * Daemon re-exec auto-selects by whether the entry script exists on disk:
  * direct `process.execPath` re-exec when it does (dev / standalone), else
  * re-enter via the host dispatcher (`MCP_HOST_DISPATCHER`) since the compiled
- * host runs the source from memory. See `ensureDaemon` for the branch.
+ * host runs the source from memory. See `daemonCommand` for the branch.
+ *
+ * The daemon is never a descendant of the bridge that starts it: the bridge
+ * runs a short-lived launcher (same entry, `--daemon-launch`) that starts the
+ * daemon detached and exits at once (`spawnDaemon`, `launchDaemon`). Hosts
+ * stop an MCP by killing its process tree, and the daemon is shared by every
+ * bridge on the machine, so stopping one bridge must never take it down.
  */
 
 import { spawn } from "node:child_process";
@@ -235,6 +241,44 @@ async function spawnDaemonHoldingLock(
   }
 }
 
+/** The launcher's flag: start the daemon detached, then exit (`launchDaemon`). */
+export const DAEMON_LAUNCH_FLAG = "--daemon-launch";
+
+/**
+ * The command that runs this server's entry with `flag` (`--daemon` or
+ * `DAEMON_LAUNCH_FLAG`), in the same shape for the launcher and the daemon.
+ */
+export function daemonCommand(
+  scriptPath: string,
+  flag: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { cmd: string; args: string[] } {
+  if (existsSync(scriptPath)) {
+    // Dev / standalone: real entry file on disk — re-exec it directly.
+    return { cmd: process.execPath, args: [scriptPath, flag] };
+  }
+  // Compiled host mode: source is compiled into the host binary and run in
+  // memory, so scriptPath is synthetic. Re-enter through the host dispatcher
+  // contract — the host injects MCP_HOST_DISPATCHER on every spawned MCP
+  // child so sidecar processes can re-invoke themselves by name.
+  const dispatcherRaw = env.MCP_HOST_DISPATCHER;
+  if (!dispatcherRaw) {
+    throw new Error(
+      "daemon entry not on disk and MCP_HOST_DISPATCHER unset — cannot spawn daemon",
+    );
+  }
+  // The host publishes either a plain executable path or (leading '[') a JSON
+  // argv prefix — source-mode hosts have no single spawnable exe, only an
+  // interpreter bootstrap.
+  const dispatcher: string[] = dispatcherRaw.trimStart().startsWith("[")
+    ? JSON.parse(dispatcherRaw)
+    : [dispatcherRaw];
+  return {
+    cmd: dispatcher[0] ?? "",
+    args: [...dispatcher.slice(1), "run-mcp", "browser-automation-mcp", flag],
+  };
+}
+
 async function spawnDaemon(
   runtimeDir: string,
   scriptPath: string,
@@ -242,43 +286,32 @@ async function spawnDaemon(
 ): Promise<{ port: number; token: string }> {
   // Redirect daemon output to .runtime/daemon.log so crashes (e.g. EADDRINUSE) are diagnosable.
   const logFd = openSync(join(runtimeDir, "daemon.log"), "a");
-  let cmd: string;
-  let cmdArgs: string[];
-  if (existsSync(scriptPath)) {
-    // Dev / standalone: real entry file on disk — re-exec it directly.
-    cmd = process.execPath;
-    cmdArgs = [scriptPath, "--daemon"];
-  } else {
-    // Compiled host mode: source is compiled into the host binary and run in
-    // memory, so scriptPath is synthetic. Re-enter through the host dispatcher
-    // contract — the host injects MCP_HOST_DISPATCHER on every spawned MCP
-    // child so sidecar processes can re-invoke themselves by name.
-    const dispatcherRaw = process.env.MCP_HOST_DISPATCHER;
-    if (!dispatcherRaw) {
-      throw new Error(
-        "daemon entry not on disk and MCP_HOST_DISPATCHER unset — cannot spawn daemon",
-      );
-    }
-    // The host publishes either a plain executable path or (leading '[') a JSON
-    // argv prefix — source-mode hosts have no single spawnable exe, only an
-    // interpreter bootstrap.
-    const dispatcher: string[] = dispatcherRaw.trimStart().startsWith("[")
-      ? JSON.parse(dispatcherRaw)
-      : [dispatcherRaw];
-    cmd = dispatcher[0] ?? "";
-    cmdArgs = [...dispatcher.slice(1), "run-mcp", "browser-automation-mcp", "--daemon"];
-  }
+  const { cmd, args } = daemonCommand(scriptPath, DAEMON_LAUNCH_FLAG);
   // Only the daemon started for a takeover gets its nonce (and so loads the
-  // lease handoff); a cold start never inherits one.
+  // lease handoff); a cold start never inherits one. The launcher hands this
+  // env and the log fd on to the daemon unchanged.
   const env: NodeJS.ProcessEnv = { ...process.env, BROWSER_AUTOMATION_MCP_RUNTIME_DIR: runtimeDir };
   delete env[TAKEOVER_NONCE_ENV];
   if (takeoverNonce) env[TAKEOVER_NONCE_ENV] = takeoverNonce;
-  const child = spawn(cmd, cmdArgs, {
+  // The launcher is our child only for the moment it takes to start the
+  // daemon; Node reaps it when it exits (no zombie). Its failure is reported
+  // here and in daemon.log; the endpoint wait below is what decides.
+  const launcher = spawn(cmd, args, {
     detached: true,
+    windowsHide: true,
     stdio: ["ignore", logFd, logFd],
     env,
   });
-  child.unref();
+  launcher.once("error", (err) => {
+    console.error(`[browser-automation-mcp] daemon launcher failed to start: ${err.message}`);
+  });
+  launcher.once("exit", (code, signal) => {
+    if (code !== 0)
+      console.error(
+        `[browser-automation-mcp] daemon launcher exited ${code ?? signal}; the daemon may not have started (see daemon.log)`,
+      );
+  });
+  launcher.unref();
 
   await waitForDaemon(runtimeDir);
   return (
@@ -287,6 +320,39 @@ async function spawnDaemon(
       throw new Error("daemon failed to start");
     })()
   );
+}
+
+/**
+ * The launcher (`--daemon-launch`): start the daemon detached and exit as soon
+ * as it is running, so its recorded parent is a process that no longer exists
+ * (POSIX reparents it to init, which reaps it; on Windows no parent-pid walk
+ * from the bridge reaches it). The daemon gets this process's env (runtime
+ * dir, takeover nonce or none) and its stdout/stderr (daemon.log) exactly as
+ * the bridge set them. Detached and hidden: no console window on Windows, its
+ * own session on POSIX. A failure to start it exits 1 with a line in
+ * daemon.log, and the bridge reports the nonzero exit.
+ */
+export function launchDaemon(scriptPath: string): void {
+  const fail = (err: unknown): never => {
+    console.error(`[daemon-launch] could not start the daemon: ${(err as Error)?.message ?? err}`);
+    process.exit(1);
+  };
+  let daemon: ReturnType<typeof spawn>;
+  try {
+    const { cmd, args } = daemonCommand(scriptPath, "--daemon");
+    daemon = spawn(cmd, args, {
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+  } catch (err) {
+    return fail(err);
+  }
+  daemon.once("error", fail);
+  daemon.once("spawn", () => {
+    daemon.unref();
+    process.exit(0);
+  });
 }
 
 type Endpoint = { port: number; token: string };

@@ -1,7 +1,9 @@
 /**
  * Entry point.
- *   --daemon : run the singleton daemon (called by spawnDaemonIfNeeded).
- *   default  : run a per-agent MCP bridge over stdio; lazy-spawns the daemon.
+ *   --daemon        : run the singleton daemon (started by the launcher below).
+ *   --daemon-launch : launcher — start the daemon detached, then exit, so the
+ *                     daemon is no descendant of the bridge that needed it.
+ *   default         : run a per-agent MCP bridge over stdio; lazy-spawns the daemon.
  *
  * Optional flags:
  *   --agent <label>   Human-readable agent label surfaced in lease records.
@@ -9,7 +11,13 @@
 
 import { join } from "node:path";
 import { startDaemon } from "./daemon/server";
-import { ensureDaemon, replaceDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
+import {
+  DAEMON_LAUNCH_FLAG,
+  ensureDaemon,
+  launchDaemon,
+  replaceDaemon,
+  takeOverPreVersionDaemon,
+} from "./daemon/spawn";
 import { startBridge } from "./bridge/mcp";
 import { parseWakeUrl } from "./bridge/wake";
 import { parseDefaultBrowser } from "./bridge/meta";
@@ -50,6 +58,10 @@ function resolveRuntimeDir(): string {
 async function main(): Promise<void> {
   const runtimeDir = resolveRuntimeDir();
   const args = process.argv.slice(2);
+  if (args.includes(DAEMON_LAUNCH_FLAG)) {
+    launchDaemon(process.argv[1]!); // exits once the daemon is running
+    return;
+  }
   if (args.includes("--daemon")) {
     await startDaemon(runtimeDir);
     await new Promise<void>(() => {}); // run forever

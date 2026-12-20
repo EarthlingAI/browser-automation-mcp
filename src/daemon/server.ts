@@ -762,9 +762,48 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
             `[daemon] released ${released.length} lease(s) from disconnected session ${client.sessionId}`,
           );
         }
+        exitIfNoBridges();
       }
     });
   });
+
+  /**
+   * Last-bridge rule: when a subscribed bridge's socket closes and no
+   * subscribed bridge socket is left, the daemon ends itself — the socket
+   * close is the only signal (no timer). It is started detached from the
+   * bridge that needed it (spawn.ts), so nothing else stops it.
+   *  - Only a subscribed bridge socket counts. A connection that never
+   *    subscribed (an endpoint probe, a bridge that has not subscribed yet)
+   *    neither keeps the daemon alive nor ends it, so a fresh daemon that has
+   *    had no subscriber yet never exits on a probe. Browser (relay) sockets
+   *    never count.
+   *  - A takeover drain (`shuttingDown`) owns its own exit (finishDrain, once
+   *    nothing is in flight); this rule never cuts it short, and it ends the
+   *    daemon even if every bridge has left meanwhile.
+   *  - Endpoint files go, the listener closes and the process exits in the
+   *    same tick, so a bridge either finds no endpoint and spawns a new
+   *    daemon, or had already read it and loses its connection: in session it
+   *    recovers through ensureDaemon; one still starting up has its subscribe
+   *    fail (a narrow race with the last bridge leaving at that instant).
+   * Known hole: a spawner that dies between spawning the daemon and
+   * subscribing leaves an idle daemon nobody has subscribed to. It stays
+   * until a later bridge subscribes and then leaves — reusable, not
+   * stranded, since the next bridge finds and uses it.
+   */
+  function exitIfNoBridges(): void {
+    if (shuttingDown || exiting) return;
+    for (const c of bridgeClients) if (c.sessionId) return;
+    exiting = true;
+    journal("daemon_exit", { reason: "no bridges" });
+    console.error("[daemon] last bridge disconnected; exiting");
+    cleanup();
+    tcp.close();
+    wss.close();
+    engineWss.close();
+    for (const ws of extSockets.values()) ws.terminate();
+    for (const c of bridgeClients) c.socket.destroy();
+    process.exit(0);
+  }
 
   async function handleBridgeLine(
     client: BridgeClient,

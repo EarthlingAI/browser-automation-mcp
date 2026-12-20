@@ -457,12 +457,13 @@ async function withRelayEnv(d, fn) {
   }
 }
 
-/** Stop a daemon spawned by the code under test, via the versioned path. */
-async function stopSpawned(dir, ep) {
-  const killer = await fakeBridge(ep, { protocolVersion: DAEMON_PROTOCOL_VERSION + 1 });
-  assert.equal((await killer.call({ type: "shutdown" })).ok, true);
-  killer.close();
+/**
+ * A daemon spawned by the code under test ends itself once its last
+ * subscribed bridge has left (the last-bridge rule): wait for that.
+ */
+async function stopSpawned(dir) {
   await waitFor(() => !existsSync(join(dir, "daemon.port")), 5000, "spawned daemon exit");
+  assert.ok(journalEvents(dir).some((e) => e.event === "daemon_exit" && e.reason === "no bridges"));
 }
 
 test("live daemon: replaceDaemon holds the lock; an old-build bridge reconnecting meanwhile waits and joins the new daemon", async (t) => {
@@ -503,7 +504,7 @@ test("live daemon: replaceDaemon holds the lock; an old-build bridge reconnectin
     old.close();
     const journal = readFileSync(join(d.dir, "liveness.jsonl"), "utf8");
     assert.match(journal, /"event":"daemon_takeover"[^\n]*"from":"older_version"/);
-    await stopSpawned(d.dir, fresh);
+    await stopSpawned(d.dir);
   });
 });
 
@@ -583,7 +584,7 @@ test("pre-version takeover: OS-verified daemon on the port is stopped and replac
     b.close();
     const journal = readFileSync(join(dir, "liveness.jsonl"), "utf8");
     assert.match(journal, new RegExp(`"event":"daemon_takeover"[^\\n]*"from":"pre_version"[^\\n]*"oldPid":${old.child.pid}`));
-    await stopSpawned(dir, fresh);
+    await stopSpawned(dir);
   });
 });
 
@@ -1653,7 +1654,7 @@ test("live daemon: replaceDaemon goes on when the old daemon is killed mid-drain
     back.close();
     newer.close();
     a.close();
-    await stopSpawned(d.dir, fresh);
+    await stopSpawned(d.dir);
   });
 });
 
@@ -1690,7 +1691,6 @@ test("live daemon: leases carried to the nonce-matched new daemon hold again onc
     const waited = await waiting;
     assert.equal(waited.ok, true, "the gap call waited for Chrome");
     assert.deepEqual(waited.result.map((x) => x.id), [11, 12]);
-    early.close();
     // Two tab queries: the gap call's and the carried-lease check.
     await waitFor(() => kinds(chrome2, "tabs_query") === 2, 5000, "carried tabs checked");
     await sleep(200);
@@ -1714,9 +1714,9 @@ test("live daemon: leases carried to the nonce-matched new daemon hold again onc
     // s-d's tab was gone when Chrome reported its tabs: dropped.
     const d2 = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-d" });
     assert.equal((await d2.call({ type: "exec", tabId: 13, command: { kind: "evaluate", expression: "1" } })).error, "lease_required");
-    for (const b of [other, c2, a2, d2, newer, ...Object.values(holders)]) b.close();
+    for (const b of [early, other, c2, a2, d2, newer, ...Object.values(holders)]) b.close();
     chrome2.ws.close();
-    await stopSpawned(d.dir, fresh);
+    await stopSpawned(d.dir);
   });
 });
 
@@ -1905,4 +1905,190 @@ test("daemon.lock: held while its holder process lives (pid + OS start time), no
   assert.equal(await daemonLockHeld(dir), true);
   lock(`${longAgo} ${process.pid} -`);
   assert.equal(await daemonLockHeld(dir), false);
+});
+
+// ─── daemon lifetime ─────────────────────────────────────────────────
+
+const journalEvents = (dir) =>
+  readFileSync(join(dir, "liveness.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+
+/** A bare TCP connection to the daemon that never subscribes (an endpoint probe). */
+async function rawConnection(endpoint) {
+  const sock = createConnection({ host: "127.0.0.1", port: endpoint.port });
+  await new Promise((r, j) => (sock.once("connect", r), sock.once("error", j)));
+  sock.on("error", () => {});
+  const closed = new Promise((r) => sock.once("close", r));
+  return { sock, closed };
+}
+
+test("live daemon: probes and unsubscribed connections neither keep the daemon alive nor end it; the last subscribed bridge leaving does", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const chrome = fakeExtension(d.relay, "", [tab(11)]);
+  await chrome.opened;
+  // A fresh daemon nobody has subscribed to yet survives probes and a bad subscribe.
+  for (let i = 0; i < 3; i++) {
+    const p = await rawConnection(d.endpoint);
+    p.sock.destroy();
+    await p.closed;
+  }
+  const bad = await fakeBridge({ ...d.endpoint, token: "wrong" });
+  assert.equal(bad.sub.ok, false);
+  bad.close();
+  await bad.closed;
+  const a = await fakeBridge(d.endpoint, { sessionId: "s-a" });
+  assert.equal(a.sub.ok, true, "still serving after probes and an unsubscribed close");
+  const b = await fakeBridge(d.endpoint, { sessionId: "s-b" });
+  // An unsubscribed connection left open does not keep it alive.
+  const idle = await rawConnection(d.endpoint);
+  a.close();
+  await waitFor(() => journalEvents(d.dir).some((e) => e.event === "bridge_close" && e.sessionId === "s-a"), 5000, "a's close");
+  assert.equal((await b.call({ type: "list_tabs", browser: "chrome" })).ok, true, "one bridge left: still serving");
+  assert.equal(d.child.exitCode, null);
+  b.close();
+  assert.equal(await d.exited, 0, "the last bridge leaving ends it cleanly");
+  await idle.closed;
+  assert.equal(existsSync(join(d.dir, "daemon.port")), false, "endpoint files removed");
+  assert.equal(existsSync(join(d.dir, "subscribe.token")), false);
+  const events = journalEvents(d.dir);
+  assert.deepEqual(events.at(-1), { ...events.at(-1), event: "daemon_exit", reason: "no bridges" });
+  assert.equal(events.filter((e) => e.event === "daemon_exit").length, 1);
+});
+
+test("live daemon: a draining daemon is not ended by the last bridge leaving; the drain still ends it", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const chrome = fakeExtension(d.relay, "", [tab(11)], { delayMs: { evaluate: 1500 } });
+  await chrome.opened;
+  const a = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-a" });
+  assert.equal((await a.call({ type: "switch_tab", tabId: 11 })).ok, true);
+  void a.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+  await waitFor(() => kinds(chrome, "evaluate") === 1, 5000, "exec reached the extension");
+  const newer = await fakeBridge(d.endpoint, { protocolVersion: NEWER, sessionId: "s-newer" });
+  assert.equal((await newer.call({ type: "shutdown", takeoverNonce: "n".repeat(32) })).ok, true);
+  // Every subscribed bridge leaves while the call is still in flight.
+  a.close();
+  newer.close();
+  await waitFor(() => journalEvents(d.dir).filter((e) => e.event === "bridge_close").length === 2, 5000, "both closes");
+  assert.equal(d.child.exitCode, null, "the drain, not the last-bridge rule, owns the exit");
+  assert.equal(existsSync(join(d.dir, "daemon.port")), true, "endpoint kept during the drain");
+  assert.equal(await d.exited, 0, "the drain ends it once nothing is in flight");
+  const events = journalEvents(d.dir).map((e) => e.event);
+  assert.ok(events.includes("daemon_drained"));
+  assert.equal(events.includes("daemon_exit"), false);
+});
+
+test("daemon command: the launcher and the daemon share the entry or dispatcher shape", async () => {
+  const { daemonCommand, DAEMON_LAUNCH_FLAG } = await import("../../dist/test-exports.mjs");
+  assert.equal(DAEMON_LAUNCH_FLAG, "--daemon-launch");
+  assert.deepEqual(daemonCommand(ENTRY, DAEMON_LAUNCH_FLAG), { cmd: process.execPath, args: [ENTRY, DAEMON_LAUNCH_FLAG] });
+  assert.deepEqual(daemonCommand(ENTRY, "--daemon"), { cmd: process.execPath, args: [ENTRY, "--daemon"] });
+  const missing = join(tmpdir(), "bamcp-no-such-entry.js");
+  assert.deepEqual(daemonCommand(missing, "--daemon", { MCP_HOST_DISPATCHER: "/opt/host/bin/host" }), {
+    cmd: "/opt/host/bin/host",
+    args: ["run-mcp", "browser-automation-mcp", "--daemon"],
+  });
+  assert.deepEqual(daemonCommand(missing, DAEMON_LAUNCH_FLAG, { MCP_HOST_DISPATCHER: '["python", "-m", "host"]' }), {
+    cmd: "python",
+    args: ["-m", "host", "run-mcp", "browser-automation-mcp", DAEMON_LAUNCH_FLAG],
+  });
+  assert.throws(() => daemonCommand(missing, "--daemon", {}), /MCP_HOST_DISPATCHER unset/);
+  // The launcher is never mistaken for a daemon by the pre-version takeover's check.
+  assert.equal(looksLikeDaemonCommandLine(`node index.js ${DAEMON_LAUNCH_FLAG}`), false);
+});
+
+/**
+ * A stand-in entry: as the launcher it runs the real launchDaemon; as the
+ * "daemon" it records who it is, writes an endpoint and exits at once.
+ */
+function fakeEntry(dir) {
+  const exportsUrl = new URL("../../dist/test-exports.mjs", import.meta.url).href;
+  const path = join(dir, "fake-entry.mjs");
+  writeFileSync(
+    path,
+    `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+const dir = process.env.BROWSER_AUTOMATION_MCP_RUNTIME_DIR;
+if (process.argv.includes("--daemon-launch")) {
+  writeFileSync(join(dir, "launcher.pid"), String(process.pid));
+  const { launchDaemon } = await import(${JSON.stringify(exportsUrl)});
+  launchDaemon(process.argv[1]);
+} else if (process.argv.includes("--daemon")) {
+  console.log("fake daemon stdout");
+  writeFileSync(join(dir, "fake-daemon.json"), JSON.stringify({
+    pid: process.pid,
+    ppid: process.ppid,
+    nonce: process.env[${JSON.stringify(TAKEOVER_NONCE_ENV)}] ?? null,
+  }));
+  writeFileSync(join(dir, "subscribe.token"), "tok");
+  writeFileSync(join(dir, "daemon.port"), "1");
+}
+`,
+  );
+  return path;
+}
+
+const pidGone = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === "ESRCH";
+  }
+};
+
+test("spawn: the daemon is started through a launcher that exits, so it is no descendant of the bridge; env and log reach it", async (t) => {
+  const { ensureDaemon, replaceDaemon } = await import("../../dist/test-exports.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-launch-"));
+  const saved = process.env[TAKEOVER_NONCE_ENV];
+  t.after(() => {
+    if (saved === undefined) delete process.env[TAKEOVER_NONCE_ENV];
+    else process.env[TAKEOVER_NONCE_ENV] = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const entry = fakeEntry(dir);
+  // Cold start: a nonce in the bridge's own env is never inherited.
+  process.env[TAKEOVER_NONCE_ENV] = "x".repeat(32);
+  assert.deepEqual(await ensureDaemon(dir, entry), { port: 1, token: "tok" });
+  const info = await waitFor(
+    () => existsSync(join(dir, "fake-daemon.json")) && JSON.parse(readFileSync(join(dir, "fake-daemon.json"), "utf8")),
+    10_000,
+    "fake daemon record",
+  );
+  const launcherPid = Number(readFileSync(join(dir, "launcher.pid"), "utf8"));
+  assert.notEqual(info.ppid, process.pid, "the daemon's parent is not the bridge");
+  if (process.platform === "win32") assert.equal(info.ppid, launcherPid, "its recorded parent is the launcher");
+  await waitFor(() => pidGone(launcherPid), 10_000, "launcher exit");
+  assert.equal(info.nonce, null, "a cold start never inherits a nonce");
+  await waitFor(() => readFileSync(join(dir, "daemon.log"), "utf8").includes("fake daemon stdout"), 5000, "daemon output in daemon.log");
+  assert.equal(existsSync(join(dir, "daemon.lock")), false, "lock released");
+
+  // A takeover's daemon gets exactly the replacer's nonce through the launcher.
+  for (const f of ["fake-daemon.json", "daemon.port", "subscribe.token"]) rmSync(join(dir, f));
+  let sent;
+  const gone = { port: await freePort(), token: "old" };
+  await replaceDaemon(dir, entry, gone, async (nonce) => ((sent = nonce), { closed: Promise.resolve() }));
+  const taken = await waitFor(
+    () => existsSync(join(dir, "fake-daemon.json")) && JSON.parse(readFileSync(join(dir, "fake-daemon.json"), "utf8")),
+    10_000,
+    "takeover daemon record",
+  );
+  assert.match(sent, /^[0-9a-f]{32}$/);
+  assert.equal(taken.nonce, sent);
+});
+
+test("spawn: a launcher that cannot start the daemon exits nonzero with the reason", async () => {
+  const exportsUrl = new URL("../../dist/test-exports.mjs", import.meta.url).href;
+  const env = { ...process.env };
+  delete env.MCP_HOST_DISPATCHER;
+  const child = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", `const m = await import(${JSON.stringify(exportsUrl)}); m.launchDaemon(${JSON.stringify(join(tmpdir(), "bamcp-no-such-entry.js"))});`],
+    { env, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (c) => (stderr += c));
+  const code = await new Promise((r) => child.once("exit", r));
+  assert.equal(code, 1);
+  assert.match(stderr, /could not start the daemon: daemon entry not on disk and MCP_HOST_DISPATCHER unset/);
 });

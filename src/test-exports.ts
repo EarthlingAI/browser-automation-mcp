@@ -77,6 +77,9 @@ export {
   daemonLockHeld,
   parseDaemonLock,
   refreshDaemonLockTimestamp,
+  daemonCommand,
+  launchDaemon,
+  DAEMON_LAUNCH_FLAG,
 } from "./daemon/spawn";
 export { takeTakeoverHandoff, writeTakeoverHandoff } from "./daemon/handoff";
 export {
