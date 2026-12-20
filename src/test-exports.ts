@@ -78,7 +78,7 @@ export {
   parseDaemonLock,
   refreshDaemonLockTimestamp,
 } from "./daemon/spawn";
-export { takeLeaseHandoff, writeLeaseHandoff } from "./daemon/handoff";
+export { takeTakeoverHandoff, writeTakeoverHandoff } from "./daemon/handoff";
 export {
   parseNetstatListeningPid,
   parseLsofPid,

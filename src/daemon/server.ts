@@ -37,7 +37,13 @@ import {
   BROWSER_EXTENSION_ORIGIN,
 } from "../protocol";
 import { TabLeaseManager } from "./leases";
-import { HandoffLease, isValidTakeoverNonce, takeLeaseHandoff, writeLeaseHandoff } from "./handoff";
+import {
+  HandoffLease,
+  isBrowserKey,
+  isValidTakeoverNonce,
+  takeTakeoverHandoff,
+  writeTakeoverHandoff,
+} from "./handoff";
 import { refreshDaemonLockTimestamp } from "./spawn";
 import { extTimeoutError, inferExtTimeout } from "./timeouts";
 import {
@@ -194,6 +200,8 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
    * connection itself is the signal — bounded by the call's own deadline,
    * instead of failing at once. A deliberate close (1000/1005), a browser
    * never seen by this daemon, or one gone longer than this fails at once.
+   * A browser the takeover handoff lists as connected to the old daemon is
+   * expected back the same way, as if it dropped at this daemon's boot.
    */
   const RECONNECT_EXPECTED_MS = 30_000;
   const socketWaiters = new Map<BrowserKey, Set<() => void>>();
@@ -301,7 +309,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   // bind failure above), so only now take the lease handoff — before any
   // browser can connect and before any bridge can subscribe.
   await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
-  loadLeaseHandoff();
+  loadTakeoverHandoff();
 
   // Engine relay: only engine-role extensions dial it (`?browser=engine:<id>`),
   // and only a versioned daemon opens it — an old daemon never answers them,
@@ -338,19 +346,24 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     onExtConnection(ws, browser.key);
   });
 
-  function loadLeaseHandoff(): void {
+  function loadTakeoverHandoff(): void {
     const nonce = process.env[TAKEOVER_NONCE_ENV];
     delete process.env[TAKEOVER_NONCE_ENV];
     // Always read (and so delete) the file: a cold start (no nonce) or a
     // different takeover's nonce loads nothing from it.
-    const carried = takeLeaseHandoff(runtimeDir, nonce);
+    const { leases: carried, browsers } = takeTakeoverHandoff(runtimeDir, nonce);
+    // The browsers connected to the old daemon redial this one on their own
+    // (the old relays closed under them). Until each does, a call for it
+    // waits for that connection within its own deadline, as for a browser
+    // that just dropped, rather than being refused in the takeover's gap.
+    const bootedAt = Date.now();
+    for (const key of browsers) {
+      if (!isConnected(key)) lastExtDisconnect.set(key, { at: bootedAt, cause: "daemon takeover", code: 1012 });
+    }
     let loaded = 0;
     for (const l of carried) {
-      const validKey =
-        l.browser === CHROME_KEY ||
-        (l.browser.startsWith("engine:") && isValidHostBrowserId(l.browser.slice("engine:".length)));
       // The tab id must keep naming the same tab here: same browser index.
-      if (!validKey || !browserIdx.adopt(l.browser, l.browserIndex)) continue;
+      if (!isBrowserKey(l.browser) || !browserIdx.adopt(l.browser, l.browserIndex)) continue;
       if (browserIdx.toGlobal(l.browser, l.localTabId) !== l.tabId) continue;
       leases.carry({
         tabId: l.tabId,
@@ -364,7 +377,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       set.add(l.tabId);
       loaded++;
     }
-    if (nonce) journal("lease_handoff_loaded", { offered: carried.length, loaded });
+    if (nonce) journal("lease_handoff_loaded", { offered: carried.length, loaded, browsers });
   }
 
   /** Drop carried leases whose tab this browser no longer has. */
@@ -1266,14 +1279,16 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       ),
     );
     if (takeoverNonce) {
-      const handoff: HandoffLease[] = leases.allWithCarried().flatMap((l) => {
+      const handoffLeases: HandoffLease[] = leases.allWithCarried().flatMap((l) => {
         const { key, localId } = browserIdx.fromGlobal(l.tabId);
         if (!key) return [];
         return [{ ...l, browser: key, browserIndex: browserIdx.indexOf(key), localTabId: localId }];
       });
       try {
-        writeLeaseHandoff(runtimeDir, takeoverNonce, handoff);
-        journal("lease_handoff_written", { leases: handoff.length });
+        // Still connected now: the relays close only after this write.
+        const browsers = [...extSockets.keys()].filter(isConnected);
+        writeTakeoverHandoff(runtimeDir, takeoverNonce, { leases: handoffLeases, browsers });
+        journal("lease_handoff_written", { leases: handoffLeases.length, browsers });
       } catch (err: any) {
         journal("lease_handoff_failed", { error: err?.message ?? String(err) });
       }

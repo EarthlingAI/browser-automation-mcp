@@ -1678,13 +1678,21 @@ test("live daemon: leases carried to the nonce-matched new daemon hold again onc
     assert.equal(await d.exited, 0);
     assert.equal(existsSync(join(d.dir, DAEMON_HANDOFF_FILE)), false, "consumed by the new daemon");
     const journal = readFileSync(join(d.dir, "liveness.jsonl"), "utf8");
-    assert.match(journal, /"event":"lease_handoff_written","leases":3/);
-    assert.match(journal, /"event":"lease_handoff_loaded","offered":3,"loaded":3/);
+    assert.match(journal, /"event":"lease_handoff_written","leases":3,"browsers":\["chrome"\]/);
+    assert.match(journal, /"event":"lease_handoff_loaded","offered":3,"loaded":3,"browsers":\["chrome"\]/);
 
+    // A call sent before Chrome is back waits for it instead of being refused.
+    const early = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-early" });
+    const waiting = early.call({ type: "list_tabs", browser: "chrome" });
     // The user's Chrome reconnects to the new daemon; tab 13 has gone meanwhile.
     const chrome2 = fakeExtension(d.relay, "", [tab(11), tab(12)]);
     await chrome2.opened;
-    await waitFor(() => kinds(chrome2, "tabs_query") === 1, 5000, "carried tabs checked");
+    const waited = await waiting;
+    assert.equal(waited.ok, true, "the gap call waited for Chrome");
+    assert.deepEqual(waited.result.map((x) => x.id), [11, 12]);
+    early.close();
+    // Two tab queries: the gap call's and the carried-lease check.
+    await waitFor(() => kinds(chrome2, "tabs_query") === 2, 5000, "carried tabs checked");
     await sleep(200);
 
     const other = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-b" });
@@ -1756,31 +1764,98 @@ test("live daemon: a handoff is loaded only with its nonce; a cold start deletes
   assert.equal(await leaseOf11(partial), "lease_required");
 });
 
-test("lease handoff file: atomic write; read once; wrong nonce, missing, partial or malformed means no leases", async () => {
-  const { takeLeaseHandoff, writeLeaseHandoff } = await import("../../dist/test-exports.mjs");
+test("takeover handoff file: atomic write; read once; wrong nonce, missing, partial or malformed means no leases and no browsers", async () => {
+  const { takeTakeoverHandoff, writeTakeoverHandoff } = await import("../../dist/test-exports.mjs");
   const dir = mkdtempSync(join(tmpdir(), "bamcp-handoff-unit-"));
+  const none = { leases: [], browsers: [] };
+  const write = (browsers = ["chrome", "engine:titan"]) =>
+    writeTakeoverHandoff(dir, nonce, { leases: [handoffLease(11, "s-1")], browsers });
+  const nonce = "a".repeat(32);
   try {
-    const nonce = "a".repeat(32);
     const path = join(dir, DAEMON_HANDOFF_FILE);
-    assert.deepEqual(takeLeaseHandoff(dir, nonce), [], "missing file");
-    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
+    assert.deepEqual(takeTakeoverHandoff(dir, nonce), none, "missing file");
+    write();
     assert.deepEqual(readdirSync(dir), [DAEMON_HANDOFF_FILE], "no temp file left behind");
-    assert.deepEqual(takeLeaseHandoff(dir, nonce).map((l) => l.tabId), [11]);
+    const got = takeTakeoverHandoff(dir, nonce);
+    assert.deepEqual(got.leases.map((l) => l.tabId), [11]);
+    assert.deepEqual(got.browsers, ["chrome", "engine:titan"]);
     assert.equal(existsSync(path), false, "deleted once read");
-    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
-    assert.deepEqual(takeLeaseHandoff(dir, "b".repeat(32)), [], "another takeover's nonce");
+    write();
+    assert.deepEqual(takeTakeoverHandoff(dir, "b".repeat(32)), none, "another takeover's nonce");
     assert.equal(existsSync(path), false);
-    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
-    assert.deepEqual(takeLeaseHandoff(dir, undefined), [], "cold start");
+    write();
+    assert.deepEqual(takeTakeoverHandoff(dir, undefined), none, "cold start");
     assert.equal(existsSync(path), false);
     for (const bad of ["", "{", "null", "[]", JSON.stringify({ nonce, leases: "x" })]) {
       writeFileSync(path, bad);
-      assert.deepEqual(takeLeaseHandoff(dir, nonce), [], `malformed: ${bad}`);
+      assert.deepEqual(takeTakeoverHandoff(dir, nonce), none, `malformed: ${bad}`);
     }
     writeFileSync(path, JSON.stringify({ nonce, leases: [handoffLease(11, "s-1"), { tabId: "x" }, null] }));
-    assert.deepEqual(takeLeaseHandoff(dir, nonce).map((l) => l.tabId), [11], "bad entries skipped");
+    assert.deepEqual(takeTakeoverHandoff(dir, nonce).leases.map((l) => l.tabId), [11], "bad entries skipped");
+    // A v7 daemon's handoff names no browsers; a bad browser list expects none.
+    for (const browsers of [undefined, "chrome", ["chrome", "engine:"], ["chrome", 3], ["firefox"]]) {
+      writeFileSync(path, JSON.stringify({ nonce, leases: [], browsers }));
+      assert.deepEqual(takeTakeoverHandoff(dir, nonce).browsers, [], `browsers: ${JSON.stringify(browsers)}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("live daemon: after a takeover, a call for a browser the handoff lists waits for it to reconnect; cold, unlisted or bad handoffs refuse at once", async (t) => {
+  const nonce = "w".repeat(32);
+  const handoff = (browsers) => {
+    const dir = mkdtempSync(join(tmpdir(), "bamcp-expect-"));
+    writeFileSync(join(dir, DAEMON_HANDOFF_FILE), JSON.stringify({ nonce, leases: [], browsers }));
+    return dir;
+  };
+  const bridgeOn = async (d) => {
+    const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+    t.after(() => b.close());
+    return b;
+  };
+  // Listed and started with the takeover's nonce: the call waits (no sleep, no
+  // resend) and goes on the browser's connection.
+  const listed = await startDaemon({ dir: handoff(["chrome"]), env: { [TAKEOVER_NONCE_ENV]: nonce } });
+  t.after(() => listed.stop());
+  const b = await bridgeOn(listed);
+  const pending = b.call({ type: "list_tabs", browser: "chrome" });
+  await sleep(300);
+  const ext = fakeExtension(listed.relay, "", [tab(21)]);
+  await ext.opened;
+  const r = await pending;
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.result.map((x) => x.id), [21]);
+  assert.match(readFileSync(join(listed.dir, "liveness.jsonl"), "utf8"), /"event":"lease_handoff_loaded","offered":0,"loaded":0,"browsers":\["chrome"\]/);
+  ext.ws.close();
+
+  // Listed but it never comes back: the call ends at its own deadline with the
+  // honest not-connected error naming the takeover, never a hang.
+  const gone = await startDaemon({ dir: handoff(["chrome"]), env: { [TAKEOVER_NONCE_ENV]: nonce } });
+  t.after(() => gone.stop());
+  const g = await bridgeOn(gone);
+  const started = Date.now();
+  const late = await g.call({ type: "fetch", browser: "chrome", req: { url: "https://site21.test/", method: "GET", timeoutMs: 200 } });
+  assert.equal(late.ok, false);
+  assert.equal(late.kind, "extension_disconnected");
+  assert.match(late.error, /extension not connected \(last disconnect: daemon takeover, \d+s ago\)/);
+  assert.ok(Date.now() - started >= 5000, "waited out the call's own deadline");
+
+  // Refused at once, as before this protocol: a cold start (no nonce), a
+  // browser the handoff does not list, a v7 handoff naming none, a bad list.
+  for (const [label, dir, env] of [
+    ["cold start", handoff(["chrome"]), {}],
+    ["not listed", handoff(["engine:titan"]), { [TAKEOVER_NONCE_ENV]: nonce }],
+    ["v7 handoff", handoff(undefined), { [TAKEOVER_NONCE_ENV]: nonce }],
+    ["bad list", handoff(["chrome", "engine:"]), { [TAKEOVER_NONCE_ENV]: nonce }],
+  ]) {
+    const d = await startDaemon({ dir, env });
+    t.after(() => d.stop());
+    const x = await bridgeOn(d);
+    const t0 = Date.now();
+    const res = await x.call({ type: "list_tabs", browser: "chrome" });
+    assert.equal(res.kind, "extension_disconnected", label);
+    assert.ok(Date.now() - t0 < 2000, `${label}: refused at once`);
   }
 });
 

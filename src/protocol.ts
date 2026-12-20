@@ -827,8 +827,13 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *       leases to the daemon started with the shutdown's `takeoverNonce`,
  *       where each holds its tab again once its session resubscribes.
  *       Wire-additive: older bridges see a plain error during a drain.
+ *   8 — the takeover handoff also names the browsers connected to the old
+ *       daemon; until each reconnects, a call for it waits for that
+ *       connection within its own deadline instead of being refused in the
+ *       gap. No wire change; it applies from the first takeover a v8 daemon
+ *       hands off (a v7 daemon's handoff names no browsers).
  */
-export const DAEMON_PROTOCOL_VERSION = 7;
+export const DAEMON_PROTOCOL_VERSION = 8;
 
 /** First daemon protocol whose fetch/cookies honour `browser`. */
 export const DATA_BROWSER_PROTOCOL_VERSION = 6;
