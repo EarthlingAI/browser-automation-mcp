@@ -61,10 +61,24 @@ export {
   globalizeRefusal,
   hostMatches,
 } from "./daemon/browsers";
-export { DAEMON_PROTOCOL_VERSION, BROWSER_EXTENSION_ORIGIN } from "./protocol";
+export {
+  DAEMON_PROTOCOL_VERSION,
+  BROWSER_EXTENSION_ORIGIN,
+  DAEMON_HANDOFF_FILE,
+  DAEMON_DRAINING_MESSAGE,
+  TAKEOVER_NONCE_ENV,
+} from "./protocol";
 export { DaemonClient } from "./bridge/client";
 export { HOST_BROWSER_START_LIMIT_MS, mayTargetEngine, targetsEngine, parseWakeUrl, wakeHostBrowser } from "./bridge/wake";
-export { replaceDaemon, ensureDaemon, takeOverPreVersionDaemon } from "./daemon/spawn";
+export {
+  replaceDaemon,
+  ensureDaemon,
+  takeOverPreVersionDaemon,
+  daemonLockHeld,
+  parseDaemonLock,
+  refreshDaemonLockTimestamp,
+} from "./daemon/spawn";
+export { takeLeaseHandoff, writeLeaseHandoff } from "./daemon/handoff";
 export {
   parseNetstatListeningPid,
   parseLsofPid,
@@ -72,4 +86,6 @@ export {
   looksLikeDaemonCommandLine,
   findListeningPid,
   commandLineOf,
+  processStartTime,
+  pidAlive,
 } from "./daemon/takeover";

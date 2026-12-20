@@ -5,6 +5,8 @@ import {
   BridgeResponse,
   BridgeTabMeta,
   CHROME_ONLY_DAEMON_PROTOCOL,
+  DAEMON_DRAINING_KIND,
+  DAEMON_DRAINING_MESSAGE,
   DAEMON_PROTOCOL_VERSION,
   DATA_BROWSER_PROTOCOL_VERSION,
   DistributiveOmit,
@@ -21,6 +23,16 @@ type Resolver = (m: BridgeResponse) => void;
 
 type Endpoint = { port: number; token: string };
 
+/**
+ * Ask the connected daemon to shut down for a takeover tagged `takeoverNonce`;
+ * resolves once accepted, with `closed` settling when that connection closes
+ * (spawn.ts::replaceDaemon waits for it before spawning).
+ */
+export type RequestShutdown = (takeoverNonce: string) => Promise<{ closed: Promise<void> }>;
+
+/** How many takeover drains one request waits out before failing plainly. */
+const MAX_DRAIN_WAITS = 3;
+
 export interface DaemonClientOptions {
   /** Host browser identity (env BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID) — unlocks this bridge's engine browser. */
   hostBrowserId?: string;
@@ -36,7 +48,7 @@ export interface DaemonClientOptions {
    * Replace an older versioned daemon: given its endpoint and a function that
    * asks it to shut down, return the new daemon's endpoint (spawn.ts::replaceDaemon).
    */
-  replaceDaemonFn?: (old: Endpoint, requestShutdown: () => Promise<void>) => Promise<Endpoint>;
+  replaceDaemonFn?: (old: Endpoint, requestShutdown: RequestShutdown) => Promise<Endpoint>;
   /**
    * Take over a pre-version daemon (no shutdown request) and return the new
    * daemon's endpoint (spawn.ts::takeOverPreVersionDaemon). Used only when
@@ -98,6 +110,16 @@ export class DaemonClient {
    */
   daemonProtocolVersion: number | null = null;
   private replacing = false;
+  /** Settles when the current daemon socket closes. */
+  private socketClosed: Promise<void> = Promise.resolve();
+  /**
+   * Set when the current daemon is draining (protocol 7 takeover): a request
+   * came back `daemon_draining` or the daemon wrote `daemon_closing`. It is
+   * the current socket's close: nothing more is sent on that socket; every
+   * request waits for the close, then reconnects (to the daemon replacing
+   * it) and goes out there.
+   */
+  private drainWait: Promise<void> | null = null;
 
   constructor(
     endpoint: Endpoint,
@@ -112,7 +134,11 @@ export class DaemonClient {
   async connect(): Promise<void> {
     this.socket = createConnection(this._endpoint.port, "127.0.0.1");
     this.socket.setNoDelay(true);
-    this.socket.on("data", (chunk) => this.handleData(chunk));
+    const sock = this.socket;
+    const closed = new Promise<void>((resolve) => sock.once("close", () => resolve()));
+    this.socketClosed = closed;
+    this.drainWait = null;
+    this.socket.on("data", (chunk) => this.handleData(chunk, closed));
     // Per-socket: each respawn replaces `this.socket` and gets its own close handler.
     // Old socket's close fires before recover()'s new `connect` resolves, so a stale
     // close cannot drain entries that were registered after recovery completed.
@@ -200,11 +226,14 @@ export class DaemonClient {
   private async replaceOlderDaemon(): Promise<void> {
     this.replacing = true;
     try {
-      const fresh = await this.opts.replaceDaemonFn!(this._endpoint, async () => {
+      const fresh = await this.opts.replaceDaemonFn!(this._endpoint, async (takeoverNonce) => {
+        const closed = this.socketClosed;
         await this.sendOnce({
           type: "shutdown",
           reason: `bridge protocol ${DAEMON_PROTOCOL_VERSION} replaces daemon protocol ${this.daemonProtocolVersion}`,
+          takeoverNonce,
         });
+        return { closed };
       });
       this.close();
       this._endpoint = fresh;
@@ -221,7 +250,7 @@ export class DaemonClient {
     }
   }
 
-  private handleData(chunk: Buffer): void {
+  private handleData(chunk: Buffer, closed: Promise<void>): void {
     this.buffer += chunk.toString("utf8");
     let nl: number;
     while ((nl = this.buffer.indexOf("\n")) >= 0) {
@@ -234,6 +263,10 @@ export class DaemonClient {
       } catch {
         continue;
       }
+      if (!msg.id && msg.type === "daemon_closing") {
+        this.onDaemonClosing(closed);
+        continue;
+      }
       if (msg.id && this.pending.has(msg.id)) {
         this.pending.get(msg.id)!(msg);
         this.pending.delete(msg.id);
@@ -241,7 +274,40 @@ export class DaemonClient {
     }
   }
 
+  /**
+   * The draining daemon's last line: it answered everything it read before
+   * writing it and reads nothing after, so every request still unanswered on
+   * this socket never ran. They are failed as `daemon_draining` and `send`
+   * sends them again once the socket has closed.
+   */
+  private onDaemonClosing(closed: Promise<void>): void {
+    if (closed !== this.socketClosed) return;
+    this.drainWait = closed;
+    const unanswered = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const resolve of unanswered)
+      resolve({ id: "", ok: false, error: DAEMON_DRAINING_MESSAGE, kind: DAEMON_DRAINING_KIND });
+  }
+
+  /**
+   * Send one request. A daemon being replaced (protocol 7 drain) refuses it
+   * `daemon_draining` before running it: wait for that daemon's socket to
+   * close, reconnect, and send it again — safe for every request, since the
+   * refused one never ran.
+   */
   async send(req: DistributiveOmit<BridgeRequest, "id">): Promise<unknown> {
+    for (let waits = 0; ; waits++) {
+      try {
+        return await this.sendRecovering(req);
+      } catch (err: any) {
+        if (err?.kind !== DAEMON_DRAINING_KIND || waits >= MAX_DRAIN_WAITS) throw err;
+        await (this.drainWait ?? this.socketClosed);
+      }
+    }
+  }
+
+  private async sendRecovering(req: DistributiveOmit<BridgeRequest, "id">): Promise<unknown> {
+    if (this.drainWait) await this.drainWait;
     if (!this.connected) await this.recover();
     // Set once the request itself is handed to the socket: a connection lost
     // before that (e.g. during the host-browser wake) loses nothing.
@@ -406,7 +472,15 @@ export class DaemonClient {
   ): Promise<unknown> {
     const id = randomBytes(8).toString("hex");
     const full = { id, ...req } as BridgeRequest;
+    const closed = this.socketClosed;
     return new Promise((resolve, reject) => {
+      if (this.drainWait) {
+        // The daemon is draining: nothing more goes out on this socket.
+        const e: any = new Error(DAEMON_DRAINING_MESSAGE);
+        e.kind = DAEMON_DRAINING_KIND;
+        reject(e);
+        return;
+      }
       this.pending.set(id, (msg) => {
         // Env riding on the daemon response (exec only). Both paths — an
         // errored action still surfaces what happened in the environment.
@@ -423,6 +497,8 @@ export class DaemonClient {
           err.hint = msg.hint;
           err.recovery = msg.recovery;
           err.kind = msg.kind;
+          // Every later request on this socket would be refused too.
+          if (msg.kind === DAEMON_DRAINING_KIND && closed === this.socketClosed) this.drainWait = closed;
           reject(err);
         }
       });
@@ -486,7 +562,10 @@ type Req = DistributiveOmit<BridgeRequest, "id">;
  * an `exec` cannot act twice, because leases die with the connection (the
  * daemon that answers the retry is a fresh one holding none, or the same one,
  * which released this session's leases when the socket closed), so the
- * resend fails `lease_required` instead of acting again.
+ * resend fails `lease_required` instead of acting again. A takeover drain
+ * (protocol 7) hands leases on to the new daemon, but only after answering
+ * every request it read, so nothing it ran is ever cut off — and anything
+ * it did not answer never ran (`daemon_closing`, `send`).
  */
 function safeToResend(req: Req): boolean {
   if (req.type === "open_tab") return false;

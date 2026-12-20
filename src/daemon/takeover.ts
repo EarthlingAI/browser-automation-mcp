@@ -9,6 +9,9 @@
  * reused), always from the OS: the pid LISTENING on that TCP port, whose
  * command line must carry `--daemon`. Any doubt → leave it alone.
  *
+ * Also the process identity behind `daemon.lock` (spawn.ts): a pid plus the
+ * OS's creation time for it, so a reused pid never reads as the holder.
+ *
  * No dependencies: netstat (Windows), lsof (macOS; Linux first choice), ss
  * (Linux fallback); command lines from PowerShell CIM (Windows), /proc
  * (Linux), ps (macOS).
@@ -86,6 +89,51 @@ export async function findListeningPid(port: number): Promise<number | null> {
     }
   } catch {
     return null;
+  }
+}
+
+/**
+ * When the OS says process `pid` was created, as an opaque token with no
+ * spaces (equal tokens = the same process), or null when the lookup fails or
+ * there is no such process. Pids are reused; a pid plus its creation time is
+ * not. Windows: CIM CreationDate as FILETIME ticks; Linux: /proc start time
+ * (clock ticks since boot, field 22 of /proc/<pid>/stat); macOS: ps lstart.
+ */
+export async function processStartTime(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === "win32") {
+      const out = await run("powershell.exe", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToFileTimeUtc() }`,
+      ]);
+      const token = out.trim();
+      return /^\d+$/.test(token) ? token : null;
+    }
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // Fields after the parenthesised command name (which may hold spaces).
+      const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const start = rest[19]; // field 22 overall
+      return start && /^\d+$/.test(start) ? start : null;
+    }
+    const out = await run("ps", ["-o", "lstart=", "-p", String(pid)]);
+    return out.trim().replace(/\s+/g, "_") || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Is a process with this pid running (any owner)? */
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
   }
 }
 

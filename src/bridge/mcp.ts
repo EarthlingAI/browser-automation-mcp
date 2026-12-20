@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { randomUUID } from "node:crypto";
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from "node:http";
-import { DaemonClient } from "./client";
+import { DaemonClient, RequestShutdown } from "./client";
 import { BridgeSession } from "./session";
 import { registerTabTools } from "./tools/tabs";
 import { registerObserveTools } from "./tools/observe";
@@ -23,7 +23,7 @@ export interface BridgeOptions {
   defaultBrowser?: DefaultBrowser;
   replaceDaemonFn?: (
     old: { port: number; token: string },
-    requestShutdown: () => Promise<void>,
+    requestShutdown: RequestShutdown,
   ) => Promise<{ port: number; token: string }>;
   takeOverPreVersionFn?: (old: { port: number; token: string }) => Promise<{ port: number; token: string }>;
 }

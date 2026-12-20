@@ -242,7 +242,15 @@ export type BridgeRequest =
    * from a subscribed session whose protocolVersion is HIGHER than the
    * daemon's own — an older or equal bridge can never take a daemon down.
    */
-  | { id: string; type: "shutdown"; reason?: string }
+  /**
+   * Protocol 7+: the daemon DRAINS instead of exiting at once — calls in
+   * flight finish, every new request is refused `daemon_draining` (subscribe
+   * still answers), and it exits when none is left. `takeoverNonce` (from
+   * the replacing bridge, passed on to the daemon it spawns) tags the lease
+   * handoff file the draining daemon writes on its way out
+   * (DAEMON_HANDOFF_FILE); only the daemon started with that nonce loads it.
+   */
+  | { id: string; type: "shutdown"; reason?: string; takeoverNonce?: string }
   /**
    * Lease-free data reads. `browser` "chrome"/"engine" keeps the call in that
    * browser (protocol 6+); absent or "auto" = the engine browser when this
@@ -309,6 +317,16 @@ export type BridgeResponse =
       env?: TabEnvState;
       tab?: BridgeTabMeta;
     };
+
+/**
+ * Protocol 7+: the last line a draining daemon writes on each bridge socket
+ * (no `id`, so older bridges ignore it). Every request on that socket that
+ * is still unanswered when it arrives never ran: the daemon answered all it
+ * read before writing this and reads nothing after.
+ */
+export interface DaemonClosing {
+  type: "daemon_closing";
+}
 
 // ─── daemon ↔ extension ─────────────────────────────────────────────
 
@@ -802,8 +820,15 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *   6 — fetch and cookies honour `browser`: "chrome" or "engine" keeps the
  *       read in that browser with no fallback (an older daemon ignores the
  *       field and would follow the auto rule). Wire-additive.
+ *   7 — takeover drain: `shutdown` from a newer bridge lets calls in flight
+ *       finish (new requests are refused `daemon_draining`, subscribe still
+ *       answers) and the daemon exits when none is left, after sending
+ *       `daemon_closing` (DaemonClosing) on every bridge socket; it hands its
+ *       leases to the daemon started with the shutdown's `takeoverNonce`,
+ *       where each holds its tab again once its session resubscribes.
+ *       Wire-additive: older bridges see a plain error during a drain.
  */
-export const DAEMON_PROTOCOL_VERSION = 6;
+export const DAEMON_PROTOCOL_VERSION = 7;
 
 /** First daemon protocol whose fetch/cookies honour `browser`. */
 export const DATA_BROWSER_PROTOCOL_VERSION = 6;
@@ -811,8 +836,9 @@ export const DATA_BROWSER_PROTOCOL_VERSION = 6;
 /**
  * The daemon protocol a bridge WITHOUT a host browser id needs. A bridge
  * replaces an older daemon only when it needs something that daemon lacks:
- * a replacement restarts the daemon every agent on this machine shares and
- * drops every session's leases. Versions 2-4 changed only host-browser
+ * a replacement restarts the daemon every agent on this machine shares (a
+ * pre-7 daemon drops every session's leases; a 7+ one drains and hands them
+ * on). Versions 2-4 changed only host-browser
  * behaviour, so a chrome-only bridge keeps any versioned daemon (5's
  * close_tab check and reconnect wait help it too, but not enough to restart
  * every agent's daemon: it gets them when that daemon next restarts). Raise this
@@ -828,6 +854,14 @@ export type BrowserChoice = BrowserKind | "auto";
 export const DAEMON_PORT_FILE = "daemon.port";
 export const DAEMON_TOKEN_FILE = "subscribe.token";
 export const DAEMON_LOCK_FILE = "daemon.lock";
+/** Leases a draining daemon hands to its successor (protocol 7+), tagged with the takeover nonce. */
+export const DAEMON_HANDOFF_FILE = "leases.handoff.json";
+/** Env var carrying the takeover nonce to the daemon a replacing bridge spawns. */
+export const TAKEOVER_NONCE_ENV = "BROWSER_AUTOMATION_MCP_TAKEOVER_NONCE";
+/** Error kind and text for a request refused because the daemon is draining. */
+export const DAEMON_DRAINING_KIND = "daemon_draining";
+export const DAEMON_DRAINING_MESSAGE =
+  "the browser daemon is being replaced by a newer one; try again in a moment";
 
 /**
  * Loopback port the daemon binds for the WebSocket the Chrome extension dials.

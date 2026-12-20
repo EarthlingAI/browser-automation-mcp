@@ -30,9 +30,15 @@ import {
   DAEMON_PORT_FILE,
   DAEMON_TOKEN_FILE,
   DAEMON_PROTOCOL_VERSION,
+  DAEMON_DRAINING_KIND,
+  DAEMON_DRAINING_MESSAGE,
+  DaemonClosing,
+  TAKEOVER_NONCE_ENV,
   BROWSER_EXTENSION_ORIGIN,
 } from "../protocol";
 import { TabLeaseManager } from "./leases";
+import { HandoffLease, isValidTakeoverNonce, takeLeaseHandoff, writeLeaseHandoff } from "./handoff";
+import { refreshDaemonLockTimestamp } from "./spawn";
 import { extTimeoutError, inferExtTimeout } from "./timeouts";
 import {
   BrowserIndex,
@@ -111,7 +117,25 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   // "engine:<hostBrowserId>". Replace-on-reconnect is per browser key.
   const extSockets = new Map<BrowserKey, WebSocket>();
   const browserIdx = new BrowserIndex();
+  // Every connected bridge socket (subscribed or not): a drain ends them all.
+  const bridgeClients = new Set<BridgeClient>();
+  /**
+   * Takeover drain (protocol 7). `shuttingDown`: a newer bridge's shutdown
+   * was accepted — requests already in flight finish, every new one except
+   * subscribe is refused `daemon_draining` before it runs. `exiting`: none
+   * is left in flight; the daemon is on its way out and reads nothing more.
+   * `inFlight` counts bridge requests read and not yet answered.
+   */
   let shuttingDown = false;
+  let exiting = false;
+  let inFlight = 0;
+  let takeoverNonce: string | undefined;
+  /**
+   * Carried leases (from the daemon this one replaced) whose tab has not yet
+   * been seen in its browser since: checked against the browser's own tab
+   * list when it connects (chrome) or confirms (engine), and dropped if gone.
+   */
+  const unverifiedCarried = new Map<BrowserKey, Set<TabId>>();
   const pendingExt = new Map<string, (m: ExtResponse) => void>();
   // Extension requests waiting for the user to let go of the page (user_hold).
   const userHolds = new Set<string>();
@@ -193,6 +217,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     engineConfirmed.add(key);
     journal("engine_confirmed", { browser: key, via });
     settleReadyWaiters(key);
+    verifyCarried(key);
   }
   const isReady = (key: BrowserKey): boolean =>
     isConnected(key) && engineConfirmed.has(key);
@@ -272,6 +297,11 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     const browser = parseBrowserParam(req.url, "chrome");
     onExtConnection(ws, browser.ok ? browser.key : CHROME_KEY);
   });
+  // Holding the Chrome relay proves this is THE daemon (a rival exits on the
+  // bind failure above), so only now take the lease handoff — before any
+  // browser can connect and before any bridge can subscribe.
+  await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+  loadLeaseHandoff();
 
   // Engine relay: only engine-role extensions dial it (`?browser=engine:<id>`),
   // and only a versioned daemon opens it — an old daemon never answers them,
@@ -308,6 +338,53 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     onExtConnection(ws, browser.key);
   });
 
+  function loadLeaseHandoff(): void {
+    const nonce = process.env[TAKEOVER_NONCE_ENV];
+    delete process.env[TAKEOVER_NONCE_ENV];
+    // Always read (and so delete) the file: a cold start (no nonce) or a
+    // different takeover's nonce loads nothing from it.
+    const carried = takeLeaseHandoff(runtimeDir, nonce);
+    let loaded = 0;
+    for (const l of carried) {
+      const validKey =
+        l.browser === CHROME_KEY ||
+        (l.browser.startsWith("engine:") && isValidHostBrowserId(l.browser.slice("engine:".length)));
+      // The tab id must keep naming the same tab here: same browser index.
+      if (!validKey || !browserIdx.adopt(l.browser, l.browserIndex)) continue;
+      if (browserIdx.toGlobal(l.browser, l.localTabId) !== l.tabId) continue;
+      leases.carry({
+        tabId: l.tabId,
+        sessionId: l.sessionId,
+        agentLabel: l.agentLabel,
+        claimedAt: l.claimedAt,
+        reason: l.reason,
+      });
+      let set = unverifiedCarried.get(l.browser);
+      if (!set) unverifiedCarried.set(l.browser, (set = new Set()));
+      set.add(l.tabId);
+      loaded++;
+    }
+    if (nonce) journal("lease_handoff_loaded", { offered: carried.length, loaded });
+  }
+
+  /** Drop carried leases whose tab this browser no longer has. */
+  function verifyCarried(key: BrowserKey): void {
+    const ids = unverifiedCarried.get(key);
+    if (!ids?.size) return;
+    sendExt({ kind: "tabs_query" }, undefined, key)
+      .then((tabs) => {
+        if (unverifiedCarried.get(key) !== ids) return;
+        unverifiedCarried.delete(key);
+        const live = new Set((tabs as TabInfo[]).map((t) => t.id));
+        const gone = [...ids].filter((id) => !live.has(id));
+        for (const id of gone) leases.dropTab(id);
+        if (gone.length) journal("carried_leases_dropped", { browser: key, tabIds: gone });
+      })
+      .catch(() => {
+        /* checked again on the next connect */
+      });
+  }
+
   function onExtConnection(ws: WebSocket, key: BrowserKey): void {
     // Chrome keeps the historical journal shape; engine sockets are tagged.
     const tag = key === CHROME_KEY ? {} : { browser: key };
@@ -338,6 +415,8 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       }
     });
     rebroadcastIndicators(key);
+    // An engine browser's tab list is its guard's, known once it confirms.
+    if (key === CHROME_KEY) verifyCarried(key);
     // Calls that found this browser disconnected and waited for it go now.
     const waiters = socketWaiters.get(key);
     if (waiters) {
@@ -632,6 +711,12 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   const tcp = createServer((socket) => {
     const client: BridgeClient = { socket, sessionId: "", buffer: "" };
     socket.setNoDelay(true);
+    if (exiting) {
+      // Arrived after the drain finished: nothing here will be answered.
+      socket.end(JSON.stringify({ type: "daemon_closing" } satisfies DaemonClosing) + "\n");
+      return;
+    }
+    bridgeClients.add(client);
     socket.on("error", (err) => {
       console.error(`[daemon] bridge socket error: ${err.message}`);
     });
@@ -645,6 +730,9 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
       }
     });
     socket.on("close", () => {
+      bridgeClients.delete(client);
+      // On the way out of a drain: these leases were handed on, not released.
+      if (exiting) return;
       if (client.sessionId) {
         bySession.delete(client.sessionId);
         const released = leases.releaseAll(client.sessionId);
@@ -675,6 +763,35 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
     } catch {
       return;
     }
+    // After the drain finished nothing more is read: whatever arrives now
+    // never runs, which the daemon_closing line tells a v7 bridge.
+    if (exiting) return;
+    if (shuttingDown && req.type !== "subscribe" && req.type !== "shutdown") {
+      // Refused before it runs, so a v7 bridge may safely send it again to
+      // the daemon that replaces this one. Subscribe still answers, so a
+      // bridge starting now finds a live daemon and never spawns a rival; a
+      // second shutdown gets its own refusal (shutdown_in_progress).
+      respond(client, {
+        id: req.id,
+        ok: false,
+        error: DAEMON_DRAINING_MESSAGE,
+        kind: DAEMON_DRAINING_KIND,
+      });
+      return;
+    }
+    inFlight++;
+    try {
+      await answerBridgeRequest(client, req);
+    } finally {
+      inFlight--;
+      if (shuttingDown && inFlight === 0) void finishDrain();
+    }
+  }
+
+  async function answerBridgeRequest(
+    client: BridgeClient,
+    req: BridgeRequest,
+  ): Promise<void> {
     // Consume-once env passthrough for tab-targeted execs: whatever the
     // extension stamped for this tab rides out on this response and is
     // cleared (standing states are re-stamped extension-side every response,
@@ -741,6 +858,10 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           typeof req.protocolVersion === "number" ? req.protocolVersion : undefined;
         client.hostBrowserId = isValidHostBrowserId(req.hostBrowserId) ? req.hostBrowserId : undefined;
         bySession.set(req.sessionId, client);
+        // Leases carried over from the daemon this one replaced hold their
+        // tabs again now that their session is back.
+        for (const lease of leases.activate(req.sessionId))
+          pushIndicator(lease.tabId, { state: "leased", agentLabel: lease.agentLabel });
         journal("bridge_subscribe", {
           sessionId: req.sessionId,
           agentLabel: req.agentLabel,
@@ -771,19 +892,24 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
           e.kind = "shutdown_in_progress";
           throw e;
         }
+        // Drain: keep the listener, endpoint files and both relays; calls in
+        // flight (this one included) finish; new ones are refused
+        // daemon_draining. The exit follows the last answer (finishDrain).
+        // There is no overall time bound on purpose: every call in flight
+        // already has its own deadline here — the per-command watchdog
+        // (inferExtTimeout, covering the user-hold wait and a wait for a
+        // browser to reconnect), the fetch timeout inside it, and
+        // await_engine's clamp — so the drain ends within the longest of
+        // those. The requester holds daemon.lock meanwhile.
         shuttingDown = true;
+        takeoverNonce = isValidTakeoverNonce(req.takeoverNonce) ? req.takeoverNonce : undefined;
         journal("daemon_shutdown", {
           sessionId: client.sessionId,
           requesterVersion: theirs,
           reason: req.reason,
+          inFlight: inFlight - 1,
         });
-        // Reply first, then exit: endpoint files go first so no bridge
-        // dials a dying daemon; the requester holds daemon.lock meanwhile.
-        setTimeout(() => {
-          cleanup();
-          process.exit(0);
-        }, 50);
-        return { ok: true, shuttingDown: true };
+        return { ok: true, shuttingDown: true, draining: true };
       }
       case "browser_state": {
         const own = isValidHostBrowserId(client.hostBrowserId)
@@ -1105,6 +1231,74 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   console.error(
     `[daemon] protocol ${DAEMON_PROTOCOL_VERSION}; bridges on tcp://127.0.0.1:${tcpPort}, Chrome extension on ws://127.0.0.1:${extPort}, engine browsers on ws://127.0.0.1:${engineExtPort} (origin-gated)`,
   );
+
+  /**
+   * The drain is over (nothing in flight). Order matters:
+   *  1. Stop reading; write `daemon_closing` on every bridge socket and wait
+   *     until it (and every answer before it) has left this process.
+   *  2. Hand the leases on (nonce-tagged file), refresh the lock's timestamp
+   *     for older bridges' age rule, and remove the endpoint files — all
+   *     before any socket closes, so a bridge that reconnects on the close
+   *     never finds this daemon's endpoint and waits on the requester's lock.
+   *  3. Close the bridge listener and both relays (so the new daemon can bind
+   *     them), then end every bridge socket — the requester's close is its
+   *     signal to spawn the new daemon — and exit.
+   * A crash or kill anywhere before step 2 writes no handoff: the new daemon
+   * then starts with no leases, as before protocol 7.
+   */
+  async function finishDrain(): Promise<void> {
+    if (exiting) return;
+    exiting = true;
+    const clients = [...bridgeClients];
+    const bye = JSON.stringify({ type: "daemon_closing" } satisfies DaemonClosing) + "\n";
+    await Promise.all(
+      clients.map(
+        (c) =>
+          new Promise<void>((resolve) => {
+            const done = () => resolve();
+            c.socket.once("close", done);
+            try {
+              c.socket.write(bye, done);
+            } catch {
+              done();
+            }
+          }),
+      ),
+    );
+    if (takeoverNonce) {
+      const handoff: HandoffLease[] = leases.allWithCarried().flatMap((l) => {
+        const { key, localId } = browserIdx.fromGlobal(l.tabId);
+        if (!key) return [];
+        return [{ ...l, browser: key, browserIndex: browserIdx.indexOf(key), localTabId: localId }];
+      });
+      try {
+        writeLeaseHandoff(runtimeDir, takeoverNonce, handoff);
+        journal("lease_handoff_written", { leases: handoff.length });
+      } catch (err: any) {
+        journal("lease_handoff_failed", { error: err?.message ?? String(err) });
+      }
+    }
+    // The replacer (protocol 7+, it sent the nonce) holds daemon.lock.
+    if (takeoverNonce) refreshDaemonLockTimestamp(runtimeDir);
+    cleanup();
+    journal("daemon_drained", { bridges: clients.length });
+    tcp.close();
+    wss.close();
+    engineWss.close();
+    for (const ws of extSockets.values()) ws.terminate();
+    await Promise.all(
+      [...bridgeClients].map(
+        (c) =>
+          new Promise<void>((resolve) => {
+            if (c.socket.destroyed) return resolve();
+            c.socket.once("close", () => resolve());
+            c.socket.once("finish", () => resolve());
+            c.socket.end();
+          }),
+      ),
+    );
+    process.exit(0);
+  }
 
   function cleanup(): void {
     try {

@@ -1,7 +1,7 @@
 /**
  * Daemon-spawn helpers shared by the bridge entry point and the in-bridge
- * recovery path. Race protection (daemon.lock + endpoint-file polling +
- * probePort) is identical for cold start and mid-session recovery — a single
+ * recovery path. Race protection (daemon.lock held by a live process +
+ * endpoint-file polling + probePort) is identical for cold start and mid-session recovery — a single
  * implementation serves both.
  *
  * Daemon re-exec auto-selects by whether the entry script exists on disk:
@@ -11,6 +11,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   mkdirSync,
   existsSync,
@@ -26,8 +27,15 @@ import {
   DAEMON_LOCK_FILE,
   DAEMON_PORT_FILE,
   DAEMON_TOKEN_FILE,
+  TAKEOVER_NONCE_ENV,
 } from "../protocol";
-import { commandLineOf, findListeningPid, looksLikeDaemonCommandLine } from "./takeover";
+import {
+  commandLineOf,
+  findListeningPid,
+  looksLikeDaemonCommandLine,
+  pidAlive,
+  processStartTime,
+} from "./takeover";
 
 /**
  * The running daemon's bridge endpoint from the runtime dir, or null. Lives
@@ -62,16 +70,6 @@ export function probePort(port: number, timeoutMs = 500): Promise<boolean> {
   });
 }
 
-export function clearStaleEndpoint(runtimeDir: string): void {
-  for (const f of [DAEMON_PORT_FILE, DAEMON_TOKEN_FILE, DAEMON_LOCK_FILE]) {
-    try {
-      unlinkSync(join(runtimeDir, f));
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 export async function waitForDaemon(
   runtimeDir: string,
   timeoutMs = 30_000,
@@ -84,6 +82,106 @@ export async function waitForDaemon(
   throw new Error(`daemon did not write endpoint within ${timeoutMs}ms`);
 }
 
+// ─── daemon.lock ─────────────────────────────────────────────────────
+//
+// Content: "<ms timestamp> <holder pid> <holder start time>". The start time
+// is the OS's creation time for that pid (takeover.ts::processStartTime), or
+// "-" when it is not known. A bridge of this build treats the lock as held
+// exactly while that process lives: the pid must be running AND the OS must
+// report the same creation time for it now, so a pid reused by a later
+// process never reads as the holder. Holding is a signal, not an age — a
+// replacement may hold it through a long drain. When the start time is
+// unknown (or the OS lookup fails) it falls back to the age rule below.
+//
+// Older bridges parseInt the content as a timestamp with a 30 s TTL — the
+// first token stays a timestamp for them. They never reach that rule during
+// a drain: the draining daemon keeps its endpoint files and its listener, so
+// they connect to it. As it exits it refreshes the timestamp
+// (refreshDaemonLockTimestamp) and the replacer rewrites it as it spawns, so
+// an older bridge that loses its socket then waits rather than spawning.
+
+/** Age rule for locks without a known holder (and older bridges' only rule). */
+const LOCK_AGE_MS = 30_000;
+
+export interface LockLookups {
+  pidAlive: (pid: number) => boolean;
+  processStartTime: (pid: number) => Promise<string | null>;
+}
+const osLockLookups: LockLookups = { pidAlive, processStartTime };
+
+export function parseDaemonLock(text: string): { ts: number; pid?: number; start?: string } {
+  const [ts, pid, start] = text.trim().split(/\s+/);
+  const n = Number(pid);
+  return {
+    ts: parseInt(ts ?? "", 10),
+    ...(Number.isInteger(n) && n > 0 ? { pid: n } : {}),
+    ...(start && start !== "-" ? { start } : {}),
+  };
+}
+
+/** Is daemon.lock held by a live process (or, failing a known holder, young)? */
+export async function daemonLockHeld(
+  runtimeDir: string,
+  lookups: LockLookups = osLockLookups,
+): Promise<boolean> {
+  let text: string;
+  try {
+    text = readFileSync(join(runtimeDir, DAEMON_LOCK_FILE), "utf8");
+  } catch {
+    return false;
+  }
+  const lock = parseDaemonLock(text);
+  const young = Number.isFinite(lock.ts) && Date.now() - lock.ts < LOCK_AGE_MS;
+  if (lock.pid === undefined) return young;
+  if (!lookups.pidAlive(lock.pid)) return false;
+  if (lock.start === undefined) return young;
+  const now = await lookups.processStartTime(lock.pid);
+  if (now === null) return young;
+  return now === lock.start;
+}
+
+let ownStart: Promise<string | null> | undefined;
+let ownStartKnown: string | null | undefined;
+/** This process's OS creation time, looked up once. */
+function ownStartTime(lookups: LockLookups = osLockLookups): Promise<string | null> {
+  ownStart ??= lookups.processStartTime(process.pid).then((s) => (ownStartKnown = s));
+  return ownStart;
+}
+
+function writeDaemonLock(runtimeDir: string): void {
+  writeFileSync(
+    join(runtimeDir, DAEMON_LOCK_FILE),
+    `${Date.now()} ${process.pid} ${ownStartKnown ?? "-"}`,
+  );
+}
+
+function daemonLockIsOurs(runtimeDir: string): boolean {
+  try {
+    return parseDaemonLock(readFileSync(join(runtimeDir, DAEMON_LOCK_FILE), "utf8")).pid === process.pid;
+  } catch {
+    return false;
+  }
+}
+
+function releaseDaemonLock(runtimeDir: string): void {
+  if (daemonLockIsOurs(runtimeDir)) unlinkQuiet(join(runtimeDir, DAEMON_LOCK_FILE));
+}
+
+/**
+ * Restart the lock's age (first token) and keep its holder — called by a
+ * draining daemon on its way out, so an older bridge that loses its socket
+ * then finds a young lock and waits for the replacer's daemon.
+ */
+export function refreshDaemonLockTimestamp(runtimeDir: string): void {
+  const path = join(runtimeDir, DAEMON_LOCK_FILE);
+  try {
+    const text = readFileSync(path, "utf8");
+    writeFileSync(path, text.trim().replace(/^\S*/, String(Date.now())));
+  } catch {
+    /* no lock: nothing to refresh */
+  }
+}
+
 export async function ensureDaemon(
   runtimeDir: string,
   scriptPath: string,
@@ -92,20 +190,20 @@ export async function ensureDaemon(
   const existing = readDaemonEndpoint(runtimeDir);
   // Daemon cleans up its endpoint files on SIGINT/SIGTERM, but a hard kill (reboot,
   // Task Manager, OOM) leaves them behind. Probe before trusting them so we self-heal.
+  let held: boolean | undefined;
   if (existing) {
     if (await probePort(existing.port)) return existing;
     console.error(
       `[browser-automation-mcp] stale endpoint on :${existing.port}; respawning daemon`,
     );
-    clearStaleEndpoint(runtimeDir);
+    // The lock goes too only when nobody holds it: a bridge replacing a
+    // daemon that just died keeps it, and this one waits below.
+    unlinkEndpointFiles(runtimeDir);
+    held = await daemonLockHeld(runtimeDir);
+    if (!held) unlinkQuiet(join(runtimeDir, DAEMON_LOCK_FILE));
   }
 
-  const lockPath = join(runtimeDir, DAEMON_LOCK_FILE);
-  // Lock TTL must cover a full cold start (waitForDaemon budget) so a concurrent starter waits it out instead of double-spawning a daemon that is merely slow on a loaded machine.
-  if (
-    existsSync(lockPath) &&
-    Date.now() - parseInt(readFileSync(lockPath, "utf8"), 10) < 30_000
-  ) {
+  if (held ?? (await daemonLockHeld(runtimeDir))) {
     await waitForDaemon(runtimeDir);
     return (
       readDaemonEndpoint(runtimeDir) ??
@@ -125,10 +223,23 @@ export async function ensureDaemon(
 async function spawnDaemonHoldingLock(
   runtimeDir: string,
   scriptPath: string,
+  takeoverNonce?: string,
 ): Promise<{ port: number; token: string }> {
-  const lockPath = join(runtimeDir, DAEMON_LOCK_FILE);
-  writeFileSync(lockPath, String(Date.now()));
+  writeDaemonLock(runtimeDir);
+  try {
+    return await spawnDaemon(runtimeDir, scriptPath, takeoverNonce);
+  } finally {
+    // Held while this process lives, so it must be given back: the daemon is
+    // up (its endpoint now answers everyone) or it failed to start.
+    releaseDaemonLock(runtimeDir);
+  }
+}
 
+async function spawnDaemon(
+  runtimeDir: string,
+  scriptPath: string,
+  takeoverNonce: string | undefined,
+): Promise<{ port: number; token: string }> {
   // Redirect daemon output to .runtime/daemon.log so crashes (e.g. EADDRINUSE) are diagnosable.
   const logFd = openSync(join(runtimeDir, "daemon.log"), "a");
   let cmd: string;
@@ -157,10 +268,15 @@ async function spawnDaemonHoldingLock(
     cmd = dispatcher[0] ?? "";
     cmdArgs = [...dispatcher.slice(1), "run-mcp", "browser-automation-mcp", "--daemon"];
   }
+  // Only the daemon started for a takeover gets its nonce (and so loads the
+  // lease handoff); a cold start never inherits one.
+  const env: NodeJS.ProcessEnv = { ...process.env, BROWSER_AUTOMATION_MCP_RUNTIME_DIR: runtimeDir };
+  delete env[TAKEOVER_NONCE_ENV];
+  if (takeoverNonce) env[TAKEOVER_NONCE_ENV] = takeoverNonce;
   const child = spawn(cmd, cmdArgs, {
     detached: true,
     stdio: ["ignore", logFd, logFd],
-    env: { ...process.env, BROWSER_AUTOMATION_MCP_RUNTIME_DIR: runtimeDir },
+    env,
   });
   child.unref();
 
@@ -175,6 +291,7 @@ async function spawnDaemonHoldingLock(
 
 type Endpoint = { port: number; token: string };
 
+/** Pre-version takeover only: how long a terminated daemon gets to release its port. */
 const OLD_DAEMON_EXIT_MS = 10_000;
 
 /** Wait for a port to stop accepting connections; true when it closed in time. */
@@ -195,7 +312,7 @@ function unlinkQuiet(path: string): void {
   }
 }
 
-/** Remove the endpoint files only (clearStaleEndpoint also drops the lock). */
+/** Remove the endpoint files (the lock is released separately, only by its holder). */
 function unlinkEndpointFiles(runtimeDir: string): void {
   unlinkQuiet(join(runtimeDir, DAEMON_PORT_FILE));
   unlinkQuiet(join(runtimeDir, DAEMON_TOKEN_FILE));
@@ -224,51 +341,79 @@ function journalTakeover(runtimeDir: string, fields: Record<string, unknown>): v
 }
 
 /**
+ * Ask the older daemon to shut down, tagging the takeover with `takeoverNonce`;
+ * resolves once it accepted, with `closed` settling when the socket that
+ * carried the request closes — the old daemon's exit (or death).
+ */
+export type RequestShutdown = (takeoverNonce: string) => Promise<{ closed: Promise<void> }>;
+
+/**
  * Replace an OLDER versioned daemon with one from this bridge's build.
  *
- * Takes `daemon.lock` FIRST, so every other bridge that loses its socket when
- * the old daemon exits (old or new build) finds a fresh lock in ensureDaemon
- * and waits for the endpoint instead of racing to spawn its own (an old
- * bridge winning that race would resurrect the old daemon). Once the old
- * daemon accepts the shutdown, its endpoint files are unlinked at once (not
- * left to its own cleanup), it is given 10 s to close its port, and only then
- * is the new daemon spawned — never into EADDRINUSE.
+ * Takes `daemon.lock` FIRST (unless another live bridge already holds it:
+ * then that one is replacing it, and this one waits like any other), so
+ * every bridge that loses its socket when the old daemon exits (old or new
+ * build) waits for the endpoint instead of racing to spawn its own (an old
+ * bridge winning that race would resurrect the old daemon).
  *
- * If the shutdown is refused because another bridge is already replacing it,
+ * The shutdown carries a fresh takeover nonce. A protocol 7+ daemon then
+ * drains: calls in flight finish with their real results, new ones are
+ * refused (`daemon_draining`), and when none is left it writes its leases to
+ * the handoff file tagged with the nonce and exits. The signal to go on is
+ * our own socket to it closing — no polling and no time limit (each call in
+ * flight has its own deadline in the daemon). If it dies mid-drain the close
+ * still comes, no handoff is written, and the takeover goes on. An older
+ * daemon exits at once and ignores the nonce. Only then are the endpoint
+ * files removed and the new daemon spawned with the nonce, so it alone loads
+ * the handoff — never into a port still bound: if the old daemon closed our
+ * socket but still listens, it is left running with its endpoint restored.
+ *
+ * If the shutdown is refused (e.g. another bridge is already replacing it),
  * fall back to the ordinary ensureDaemon wait.
  */
 export async function replaceDaemon(
   runtimeDir: string,
   scriptPath: string,
   old: Endpoint,
-  requestShutdown: () => Promise<void>,
-  exitWaitMs = OLD_DAEMON_EXIT_MS,
+  requestShutdown: RequestShutdown,
 ): Promise<Endpoint> {
   mkdirSync(runtimeDir, { recursive: true });
-  const lockPath = join(runtimeDir, DAEMON_LOCK_FILE);
-  writeFileSync(lockPath, String(Date.now()));
+  if (!daemonLockIsOurs(runtimeDir) && (await daemonLockHeld(runtimeDir))) {
+    console.error(
+      "[browser-automation-mcp] another bridge holds daemon.lock (replacing the daemon); waiting for it",
+    );
+    return ensureDaemon(runtimeDir, scriptPath);
+  }
+  // A drain may outlast the age rule: record who holds the lock.
+  await ownStartTime();
+  writeDaemonLock(runtimeDir);
+  const takeoverNonce = randomBytes(16).toString("hex");
+  let closed: Promise<void>;
   try {
-    await requestShutdown();
+    ({ closed } = await requestShutdown(takeoverNonce));
   } catch (err: any) {
+    releaseDaemonLock(runtimeDir);
     console.error(
       `[browser-automation-mcp] daemon replacement not started (${err?.message ?? err}); waiting for the current one`,
     );
     return ensureDaemon(runtimeDir, scriptPath);
   }
-  unlinkEndpointFiles(runtimeDir);
-  if (!(await waitPortClosed(old.port, exitWaitMs))) {
-    // Accepted but still listening: leave it serving, never spawn into a
-    // bound port. Put its endpoint back so bridges keep using it.
+  await closed;
+  if (await probePort(old.port)) {
+    // Closed our socket yet still listening: leave it serving, never spawn
+    // beside it. Put its endpoint back so bridges keep using it.
     restoreEndpointFiles(runtimeDir, old);
-    unlinkQuiet(lockPath);
+    releaseDaemonLock(runtimeDir);
     throw new Error(
-      `the older browser daemon on port ${old.port} accepted shutdown but did not exit within ${Math.round(exitWaitMs / 1000)}s; it was left running`,
+      `the older browser daemon on port ${old.port} accepted shutdown and closed the connection but still listens; it was left running`,
     );
   }
+  // Its own cleanup removed them unless it died mid-drain.
+  unlinkEndpointFiles(runtimeDir);
   console.error(
     `[browser-automation-mcp] replaced an older daemon on :${old.port}; spawning this build's daemon`,
   );
-  const fresh = await spawnDaemonHoldingLock(runtimeDir, scriptPath);
+  const fresh = await spawnDaemonHoldingLock(runtimeDir, scriptPath, takeoverNonce);
   journalTakeover(runtimeDir, { from: "older_version", oldPort: old.port });
   return fresh;
 }
@@ -295,12 +440,11 @@ export async function takeOverPreVersionDaemon(
   } = { findListeningPid, commandLineOf },
 ): Promise<Endpoint> {
   mkdirSync(runtimeDir, { recursive: true });
-  const lockPath = join(runtimeDir, DAEMON_LOCK_FILE);
-  writeFileSync(lockPath, String(Date.now()));
+  writeDaemonLock(runtimeDir);
   unlinkEndpointFiles(runtimeDir);
   const giveUp = (why: string): never => {
     restoreEndpointFiles(runtimeDir, old);
-    unlinkQuiet(lockPath);
+    releaseDaemonLock(runtimeDir);
     throw new Error(`pre-version daemon left running: ${why}`);
   };
   const pid = await lookups.findListeningPid(old.port);
@@ -311,7 +455,7 @@ export async function takeOverPreVersionDaemon(
     return giveUp(`process ${pid} on port ${old.port} does not run with --daemon`);
   // The OS lookups can take most of the lock's TTL: refresh it so no other
   // bridge sees a stale lock with no endpoint files and spawns its own build.
-  writeFileSync(lockPath, String(Date.now()));
+  writeDaemonLock(runtimeDir);
   try {
     process.kill(pid);
   } catch (err: any) {

@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer, createConnection } from "node:net";
 import { createServer as createHttpServer } from "node:http";
-import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,9 @@ import {
   SERVER_INSTRUCTIONS,
   DAEMON_PROTOCOL_VERSION,
   BROWSER_EXTENSION_ORIGIN,
+  DAEMON_HANDOFF_FILE,
+  DAEMON_DRAINING_MESSAGE,
+  TAKEOVER_NONCE_ENV,
   extTimeoutError,
   USER_HELD_MESSAGE,
 } from "../../dist/test-exports.mjs";
@@ -149,8 +152,7 @@ async function waitFor(pred, ms = 10_000, what = "condition") {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-async function startDaemon() {
-  const dir = mkdtempSync(join(tmpdir(), "bamcp-routing-"));
+async function startDaemon({ dir = mkdtempSync(join(tmpdir(), "bamcp-routing-")), env = {} } = {}) {
   const relay = await freePort();
   const engineRelay = await freePort();
   assert.ok(relay !== 9223 && engineRelay !== 9224 && relay !== 9224 && engineRelay !== 9223);
@@ -160,6 +162,7 @@ async function startDaemon() {
       BROWSER_AUTOMATION_MCP_RUNTIME_DIR: dir,
       BROWSER_AUTOMATION_MCP_RELAY_PORT: String(relay),
       BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT: String(engineRelay),
+      ...env,
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -206,9 +209,10 @@ async function startDaemon() {
  * `claimable` (local ids) makes it refuse a lease on any other tab, like an
  * engine-role guard. `confirmAfterMs` makes it report `engine_confirmed` that
  * long after connecting, like an engine-role guard confirming; `log` records
- * that report and every request kind, in order.
+ * that report and every request kind, in order. `delayMs` ({kind: ms}) holds
+ * the reply to that command kind that long.
  */
-function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log, refuseLease } = {}) {
+function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log, refuseLease, delayMs = {} } = {}) {
   const url = `ws://127.0.0.1:${port}/${query ? `?browser=${query}` : ""}`;
   const ws = new WebSocket(url, { origin: BROWSER_EXTENSION_ORIGIN });
   const requests = [];
@@ -233,7 +237,9 @@ function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log, refu
     else if (req.command.kind === "tabs_remove") result = { closed: req.command.tabId };
     else if (req.command.kind === "tabs_create")
       result = { ...(tabs[0] ?? tab(1)), url: req.command.url, previousActiveTab: null };
-    ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+    const reply = () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+    if (delayMs[req.command.kind]) setTimeout(reply, delayMs[req.command.kind]);
+    else reply();
   });
   const opened = new Promise((resolve, reject) => {
     ws.once("open", () => {
@@ -252,10 +258,17 @@ function fakeExtension(port, query, tabs, { claimable, confirmAfterMs, log, refu
   return { ws, requests, opened };
 }
 
-/** Fake bridge: JSON-line request/response over the daemon's TCP port. */
+/**
+ * Fake bridge: JSON-line request/response over the daemon's TCP port.
+ * `pushes` collects id-less lines (daemon_closing); `closed` settles when the
+ * daemon's socket closes.
+ */
 async function fakeBridge(endpoint, subscribeExtra = {}) {
   const sock = createConnection({ host: "127.0.0.1", port: endpoint.port });
   await new Promise((r, j) => (sock.once("connect", r), sock.once("error", j)));
+  const closed = new Promise((r) => sock.once("close", r));
+  sock.on("error", () => {});
+  const pushes = [];
   let buf = "";
   let n = 0;
   const pending = new Map();
@@ -265,6 +278,7 @@ async function fakeBridge(endpoint, subscribeExtra = {}) {
     while ((i = buf.indexOf("\n")) >= 0) {
       const msg = JSON.parse(buf.slice(0, i));
       buf = buf.slice(i + 1);
+      if (!msg.id) pushes.push(msg);
       pending.get(msg.id)?.(msg);
       pending.delete(msg.id);
     }
@@ -281,7 +295,7 @@ async function fakeBridge(endpoint, subscribeExtra = {}) {
     token: endpoint.token,
     ...subscribeExtra,
   });
-  return { call, sub, close: () => sock.destroy() };
+  return { call, sub, closed, pushes, close: () => sock.destroy() };
 }
 
 const tab = (id, url = `https://site${id}.test/`) => ({ id, url, title: `t${id}`, windowId: 1, active: false });
@@ -459,18 +473,25 @@ test("live daemon: replaceDaemon holds the lock; an old-build bridge reconnectin
     const newer = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION + 1 });
     let lockDuringShutdown = false;
     let oldBridgeRecovery;
-    const fresh = await replaceDaemon(d.dir, ENTRY, d.endpoint, async () => {
+    let oldRuleWaits = false;
+    const fresh = await replaceDaemon(d.dir, ENTRY, d.endpoint, async (takeoverNonce) => {
       lockDuringShutdown = existsSync(join(d.dir, "daemon.lock"));
-      const r = await newer.call({ type: "shutdown", reason: "test" });
+      const r = await newer.call({ type: "shutdown", reason: "test", takeoverNonce });
       if (!r.ok) throw new Error(r.error);
-      // An old-build bridge loses its socket as the old daemon exits and runs
-      // the same ensureDaemon recovery it always has — while we hold the lock.
-      await d.exited;
-      oldBridgeRecovery = ensureDaemon(d.dir, ENTRY);
+      // Bridges lose their socket as the old daemon exits and run the
+      // ensureDaemon recovery — while we hold the lock. An old-build bridge
+      // reads the lock's first token as a timestamp with a 30 s TTL.
+      oldBridgeRecovery = newer.closed.then(() => {
+        oldRuleWaits = Date.now() - parseInt(readFileSync(join(d.dir, "daemon.lock"), "utf8"), 10) < 30_000;
+        return ensureDaemon(d.dir, ENTRY);
+      });
+      return { closed: newer.closed };
     });
     newer.close();
     assert.equal(lockDuringShutdown, true, "lock taken before the shutdown request");
-    assert.equal(d.child.exitCode, 0);
+    assert.equal(oldRuleWaits, true, "an old-build bridge's age rule also waits");
+    assert.equal(await d.exited, 0);
+    assert.equal(existsSync(join(d.dir, "daemon.lock")), false, "lock released once the new daemon is up");
     assert.notEqual(fresh.port, d.endpoint.port);
     const recovered = await oldBridgeRecovery;
     assert.deepEqual(recovered, fresh, "the old bridge waited on the lock and joined the new daemon");
@@ -486,36 +507,19 @@ test("live daemon: replaceDaemon holds the lock; an old-build bridge reconnectin
   });
 });
 
-/** A TCP server that accepts our token, answers like a daemon, and never exits on shutdown. */
-function stuckDaemon(token) {
-  return new Promise((resolve) => {
-    const srv = createServer((sock) => {
-      let buf = "";
-      sock.on("data", (dta) => {
-        buf += dta;
-        let i;
-        while ((i = buf.indexOf("\n")) >= 0) {
-          const req = JSON.parse(buf.slice(0, i));
-          buf = buf.slice(i + 1);
-          sock.write(JSON.stringify({ id: req.id, ok: req.token === undefined || req.token === token, result: { ok: true } }) + "\n");
-        }
-      });
-    });
-    srv.listen(0, "127.0.0.1", () => resolve(srv));
-  });
-}
-
-test("replaceDaemon: an old daemon that keeps its port is left running, endpoint restored, lock released", async (t) => {
+test("replaceDaemon: an old daemon that closes the connection but keeps listening is left running, endpoint restored, lock released", async (t) => {
   const { replaceDaemon } = await import("../../dist/test-exports.mjs");
   const dir = mkdtempSync(join(tmpdir(), "bamcp-stuck-"));
-  const srv = await stuckDaemon("tok");
+  const srv = createServer(() => {});
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(() => (srv.close(), rmSync(dir, { recursive: true, force: true })));
   const ep = { port: srv.address().port, token: "tok" };
   writeFileSync(join(dir, "daemon.port"), String(ep.port));
   writeFileSync(join(dir, "subscribe.token"), ep.token);
+  // Accepted, and the requester's connection closed at once — yet the port still listens.
   await assert.rejects(
-    replaceDaemon(dir, ENTRY, ep, async () => {}, 300),
-    /did not exit.*left running/,
+    replaceDaemon(dir, ENTRY, ep, async () => ({ closed: Promise.resolve() })),
+    /still listens; it was left running/,
   );
   assert.equal(existsSync(join(dir, "daemon.lock")), false, "lock released");
   assert.equal(readFileSync(join(dir, "daemon.port"), "utf8"), String(ep.port), "endpoint restored");
@@ -1058,6 +1062,11 @@ async function stubDaemon(answer) {
           sock.destroy();
           return;
         }
+        if (result === "bye") {
+          // A draining daemon's last line: this request is never answered.
+          sock.end(JSON.stringify({ type: "daemon_closing" }) + "\n");
+          return;
+        }
         sock.write(JSON.stringify({ id: req.id, ok: true, result }) + "\n");
       }
     });
@@ -1507,4 +1516,318 @@ test("fetch/cookies tools: the call's browser wins, else the server default; aut
   assert.equal(res.isError, true);
   assert.match(JSON.parse(res.content.at(-1).text).error, /this server is set to use it when a call names no browser/);
   assert.match(serverInstructions(true), /browser_fetch and browser_cookies take the same `browser`/);
+});
+
+// ─── takeover drain (protocol 7) ─────────────────────────────────────
+
+const NEWER = DAEMON_PROTOCOL_VERSION + 1;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const kinds = (ext, kind) => ext.requests.filter((r) => r.command.kind === kind).length;
+
+test("live daemon: a takeover drain lets a call in flight finish with its real result, refuses new ones plainly, and exits after it", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const chrome = fakeExtension(d.relay, "", [tab(11)], { delayMs: { evaluate: 1200 } });
+  await chrome.opened;
+  const a = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-a", agentLabel: "A" });
+  assert.equal((await a.call({ type: "switch_tab", tabId: 11 })).ok, true);
+  let answeredAt = 0;
+  const inFlight = a
+    .call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } })
+    .then((r) => ((answeredAt = Date.now()), r));
+  await waitFor(() => kinds(chrome, "evaluate") === 1, 5000, "exec reached the extension");
+
+  const newer = await fakeBridge(d.endpoint, { protocolVersion: NEWER });
+  const nonce = "n".repeat(32);
+  const ok = await newer.call({ type: "shutdown", reason: "test", takeoverNonce: nonce });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.result.draining, true);
+  assert.equal(d.child.exitCode, null, "still running while a call is in flight");
+  assert.equal(existsSync(join(d.dir, "daemon.port")), true, "endpoint kept during the drain");
+
+  // A bridge starting now still finds a live daemon (subscribe answers)…
+  const old = await fakeBridge(d.endpoint); // pre-v7 style: no protocolVersion
+  assert.equal(old.sub.ok, true);
+  // …but a new request is refused before it runs, with the plain message.
+  const refused = await old.call({ type: "list_tabs" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.kind, "daemon_draining");
+  assert.equal(refused.error, DAEMON_DRAINING_MESSAGE);
+  assert.equal(kinds(chrome, "tabs_query"), 0, "never reached the extension");
+  assert.equal((await newer.call({ type: "shutdown", takeoverNonce: nonce })).kind, "shutdown_in_progress");
+
+  const done = await inFlight;
+  assert.equal(done.ok, true);
+  assert.deepEqual(done.result, { tabSeen: 11 }, "the real result, not outcome_unknown");
+  assert.equal(await d.exited, 0);
+  const exitedAt = Date.now();
+  assert.ok(answeredAt > 0 && answeredAt <= exitedAt, "exited only after answering");
+  await a.closed;
+  assert.deepEqual(a.pushes, [{ type: "daemon_closing" }], "the last line on every socket");
+  assert.equal(existsSync(join(d.dir, "daemon.port")), false, "endpoint files removed on exit");
+  // Leases handed on, tagged with this takeover's nonce.
+  const handoff = JSON.parse(readFileSync(join(d.dir, DAEMON_HANDOFF_FILE), "utf8"));
+  assert.equal(handoff.nonce, nonce);
+  assert.deepEqual(
+    handoff.leases.map((l) => [l.tabId, l.sessionId, l.agentLabel, l.browser, l.localTabId]),
+    [[11, "s-a", "A", "chrome", 11]],
+  );
+  for (const b of [a, newer, old]) b.close();
+});
+
+test("live daemon: a v7 bridge refused daemon_draining waits for the close and sends it once to the new daemon", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const d1 = await startDaemon();
+  const d2 = await startDaemon();
+  t.after(() => Promise.all([d1.stop(), d2.stop()]));
+  const ext1 = fakeExtension(d1.relay, "", [tab(11)], { delayMs: { evaluate: 1500 } });
+  const ext2 = fakeExtension(d2.relay, "", [tab(21)]);
+  await Promise.all([ext1.opened, ext2.opened]);
+  const holder = await fakeBridge(d1.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+  assert.equal((await holder.call({ type: "switch_tab", tabId: 11 })).ok, true);
+  const held = holder.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+  await waitFor(() => kinds(ext1, "evaluate") === 1, 5000, "exec in flight");
+
+  // Recovery finds the replacing daemon once the old one has gone.
+  let recoveries = 0;
+  const c = new DaemonClient(d1.endpoint, "agent", async () => {
+    recoveries++;
+    await d1.exited;
+    return d2.endpoint;
+  });
+  t.after(() => c.close());
+  await c.connect();
+  const newer = await fakeBridge(d1.endpoint, { protocolVersion: NEWER });
+  assert.equal((await newer.call({ type: "shutdown", takeoverNonce: "x".repeat(32) })).ok, true);
+
+  const listed = await c.send({ type: "list_tabs" });
+  assert.deepEqual(listed.map((x) => x.id), [21]);
+  assert.equal(kinds(ext1, "tabs_query"), 0, "never ran on the draining daemon");
+  assert.equal(kinds(ext2, "tabs_query"), 1, "ran exactly once on the new daemon");
+  assert.equal(recoveries, 1);
+  assert.equal((await held).ok, true);
+  holder.close();
+  newer.close();
+});
+
+test("bridge: requests the draining daemon never answered (daemon_closing) are sent again after the close, even open_tab, once", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const stub = await stubDaemon((req, conn) => {
+    if (req.type === "subscribe") return { ok: true, protocolVersion: DAEMON_PROTOCOL_VERSION, pid: 1 };
+    if (req.type === "open_tab") return conn === 1 ? "bye" : tab(5);
+    return { ok: true };
+  });
+  const c = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint);
+  t.after(() => (c.close(), stub.close()));
+  await c.connect();
+  const opened = await c.send({ type: "open_tab", url: "https://a.test/" });
+  assert.equal(opened.id, 5, "never outcome_unknown: the daemon said it never ran");
+  assert.deepEqual(stub.seen, ["1:subscribe", "1:open_tab", "2:subscribe", "2:open_tab"]);
+});
+
+test("live daemon: replaceDaemon goes on when the old daemon is killed mid-drain; nothing is handed on", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const { replaceDaemon } = await import("../../dist/test-exports.mjs");
+  const chrome = fakeExtension(d.relay, "", [tab(11)], { delayMs: { evaluate: 25_000 } });
+  await chrome.opened;
+  const a = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-killed" });
+  assert.equal((await a.call({ type: "switch_tab", tabId: 11 })).ok, true);
+  void a.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+  await waitFor(() => kinds(chrome, "evaluate") === 1, 5000, "exec in flight");
+  await withRelayEnv(d, async () => {
+    const newer = await fakeBridge(d.endpoint, { protocolVersion: NEWER });
+    const fresh = await replaceDaemon(d.dir, ENTRY, d.endpoint, async (takeoverNonce) => {
+      const r = await newer.call({ type: "shutdown", takeoverNonce });
+      if (!r.ok) throw new Error(r.error);
+      setTimeout(() => d.child.kill(), 300);
+      return { closed: newer.closed };
+    });
+    await d.exited;
+    assert.notEqual(d.child.exitCode, 0, "the old daemon was killed, not drained");
+    assert.notEqual(fresh.port, d.endpoint.port);
+    assert.equal(existsSync(join(d.dir, DAEMON_HANDOFF_FILE)), false);
+    const back = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-killed" });
+    const ex = await back.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+    assert.equal(ex.error, "lease_required", "no lease survives a daemon that died");
+    back.close();
+    newer.close();
+    a.close();
+    await stopSpawned(d.dir, fresh);
+  });
+});
+
+test("live daemon: leases carried to the nonce-matched new daemon hold again once their session resubscribes", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const { replaceDaemon } = await import("../../dist/test-exports.mjs");
+  const chrome = fakeExtension(d.relay, "", [tab(11), tab(12), tab(13)]);
+  await chrome.opened;
+  const holders = {};
+  for (const [sid, tabId] of [["s-a", 11], ["s-c", 12], ["s-d", 13]]) {
+    holders[sid] = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: sid, agentLabel: sid });
+    assert.equal((await holders[sid].call({ type: "switch_tab", tabId })).ok, true);
+  }
+  await withRelayEnv(d, async () => {
+    const newer = await fakeBridge(d.endpoint, { protocolVersion: NEWER });
+    const fresh = await replaceDaemon(d.dir, ENTRY, d.endpoint, async (takeoverNonce) => {
+      const r = await newer.call({ type: "shutdown", takeoverNonce });
+      if (!r.ok) throw new Error(r.error);
+      return { closed: newer.closed };
+    });
+    assert.equal(await d.exited, 0);
+    assert.equal(existsSync(join(d.dir, DAEMON_HANDOFF_FILE)), false, "consumed by the new daemon");
+    const journal = readFileSync(join(d.dir, "liveness.jsonl"), "utf8");
+    assert.match(journal, /"event":"lease_handoff_written","leases":3/);
+    assert.match(journal, /"event":"lease_handoff_loaded","offered":3,"loaded":3/);
+
+    // The user's Chrome reconnects to the new daemon; tab 13 has gone meanwhile.
+    const chrome2 = fakeExtension(d.relay, "", [tab(11), tab(12)]);
+    await chrome2.opened;
+    await waitFor(() => kinds(chrome2, "tabs_query") === 1, 5000, "carried tabs checked");
+    await sleep(200);
+
+    const other = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-b" });
+    // s-c has not come back: its carried lease blocks nobody and is dropped.
+    assert.equal((await other.call({ type: "switch_tab", tabId: 12 })).ok, true);
+    const c2 = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-c" });
+    assert.equal((await c2.call({ type: "exec", tabId: 12, command: { kind: "evaluate", expression: "1" } })).error, "lease_required");
+    // s-a resubscribes: it holds tab 11 again, against everyone else.
+    const a2 = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-a" });
+    const taken = await other.call({ type: "switch_tab", tabId: 11 });
+    assert.equal(taken.error, "tab_leased");
+    assert.equal(taken.leasedBy, "s-a");
+    const ex = await a2.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+    assert.deepEqual(ex.result, { tabSeen: 11 });
+    assert.ok(
+      chrome2.requests.some((r) => r.command.kind === "indicator_state" && r.tabId === 11 && r.command.state.state === "leased"),
+      "the lease indicator is sent again",
+    );
+    // s-d's tab was gone when Chrome reported its tabs: dropped.
+    const d2 = await fakeBridge(fresh, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-d" });
+    assert.equal((await d2.call({ type: "exec", tabId: 13, command: { kind: "evaluate", expression: "1" } })).error, "lease_required");
+    for (const b of [other, c2, a2, d2, newer, ...Object.values(holders)]) b.close();
+    chrome2.ws.close();
+    await stopSpawned(d.dir, fresh);
+  });
+});
+
+const handoffLease = (tabId, sessionId) => ({
+  tabId,
+  sessionId,
+  agentLabel: sessionId,
+  claimedAt: 1,
+  browser: "chrome",
+  browserIndex: 0,
+  localTabId: tabId,
+});
+
+test("live daemon: a handoff is loaded only with its nonce; a cold start deletes it unread", async (t) => {
+  const nonce = "k".repeat(32);
+  const withHandoff = (content) => {
+    const dir = mkdtempSync(join(tmpdir(), "bamcp-handoff-"));
+    writeFileSync(join(dir, DAEMON_HANDOFF_FILE), content);
+    return dir;
+  };
+  const full = JSON.stringify({ nonce, leases: [handoffLease(11, "s-x")] });
+  const leaseOf11 = async (d) => {
+    const ext = fakeExtension(d.relay, "", [tab(11)]);
+    await ext.opened;
+    const x = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, sessionId: "s-x" });
+    const r = await x.call({ type: "exec", tabId: 11, command: { kind: "evaluate", expression: "1" } });
+    x.close();
+    ext.ws.close();
+    return r.ok ? "held" : r.error;
+  };
+  // Started with the takeover's nonce: the lease is back.
+  const matched = await startDaemon({ dir: withHandoff(full), env: { [TAKEOVER_NONCE_ENV]: nonce } });
+  t.after(() => matched.stop());
+  assert.equal(existsSync(join(matched.dir, DAEMON_HANDOFF_FILE)), false);
+  assert.equal(await leaseOf11(matched), "held");
+  // Cold start (no nonce): deleted, not loaded.
+  const cold = await startDaemon({ dir: withHandoff(full) });
+  t.after(() => cold.stop());
+  assert.equal(existsSync(join(cold.dir, DAEMON_HANDOFF_FILE)), false);
+  assert.equal(await leaseOf11(cold), "lease_required");
+  // A partial file with the right nonce: no leases, no error.
+  const partial = await startDaemon({ dir: withHandoff(full.slice(0, 60)), env: { [TAKEOVER_NONCE_ENV]: nonce } });
+  t.after(() => partial.stop());
+  assert.equal(existsSync(join(partial.dir, DAEMON_HANDOFF_FILE)), false);
+  assert.equal(await leaseOf11(partial), "lease_required");
+});
+
+test("lease handoff file: atomic write; read once; wrong nonce, missing, partial or malformed means no leases", async () => {
+  const { takeLeaseHandoff, writeLeaseHandoff } = await import("../../dist/test-exports.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-handoff-unit-"));
+  try {
+    const nonce = "a".repeat(32);
+    const path = join(dir, DAEMON_HANDOFF_FILE);
+    assert.deepEqual(takeLeaseHandoff(dir, nonce), [], "missing file");
+    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
+    assert.deepEqual(readdirSync(dir), [DAEMON_HANDOFF_FILE], "no temp file left behind");
+    assert.deepEqual(takeLeaseHandoff(dir, nonce).map((l) => l.tabId), [11]);
+    assert.equal(existsSync(path), false, "deleted once read");
+    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
+    assert.deepEqual(takeLeaseHandoff(dir, "b".repeat(32)), [], "another takeover's nonce");
+    assert.equal(existsSync(path), false);
+    writeLeaseHandoff(dir, nonce, [handoffLease(11, "s-1")]);
+    assert.deepEqual(takeLeaseHandoff(dir, undefined), [], "cold start");
+    assert.equal(existsSync(path), false);
+    for (const bad of ["", "{", "null", "[]", JSON.stringify({ nonce, leases: "x" })]) {
+      writeFileSync(path, bad);
+      assert.deepEqual(takeLeaseHandoff(dir, nonce), [], `malformed: ${bad}`);
+    }
+    writeFileSync(path, JSON.stringify({ nonce, leases: [handoffLease(11, "s-1"), { tabId: "x" }, null] }));
+    assert.deepEqual(takeLeaseHandoff(dir, nonce).map((l) => l.tabId), [11], "bad entries skipped");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("daemon.lock: held while its holder process lives (pid + OS start time), not by age; old timestamp locks keep the age rule", async (t) => {
+  const { daemonLockHeld, processStartTime, refreshDaemonLockTimestamp } = await import("../../dist/test-exports.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "bamcp-lock-"));
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  const holderExited = new Promise((r) => holder.once("exit", r));
+  t.after(() => {
+    if (holder.exitCode === null) holder.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const lock = (text) => writeFileSync(join(dir, "daemon.lock"), text);
+  const start = await processStartTime(holder.pid);
+  assert.ok(start && !/\s/.test(start), `OS start time token for ${holder.pid}: ${start}`);
+  const longAgo = Date.now() - 10 * 60_000;
+
+  lock(`${longAgo} ${holder.pid} ${start}`);
+  assert.equal(await daemonLockHeld(dir), true, "held while the holder lives, however old");
+  assert.equal(Date.now() - parseInt(`${Date.now()} ${holder.pid} ${start}`, 10) < 30_000, true, "older bridges still parse a timestamp");
+  lock(`${Date.now()} ${holder.pid} 12345`);
+  assert.equal(await daemonLockHeld(dir), false, "same pid, other start time: a reused pid is not the holder");
+  // The OS cannot tell: fall back to the age rule.
+  const blind = { pidAlive: () => true, processStartTime: async () => null };
+  lock(`${Date.now()} ${holder.pid} ${start}`);
+  assert.equal(await daemonLockHeld(dir, blind), true);
+  lock(`${longAgo} ${holder.pid} ${start}`);
+  assert.equal(await daemonLockHeld(dir, blind), false);
+  // A draining daemon's exit refreshes the age and keeps the holder.
+  refreshDaemonLockTimestamp(dir);
+  const refreshed = readFileSync(join(dir, "daemon.lock"), "utf8").split(" ");
+  assert.ok(Date.now() - Number(refreshed[0]) < 5000);
+  assert.deepEqual(refreshed.slice(1), [String(holder.pid), start]);
+
+  holder.kill();
+  await holderExited;
+  lock(`${Date.now()} ${holder.pid} ${start}`);
+  assert.equal(await daemonLockHeld(dir), false, "holder dead: not held, however young");
+
+  // Old-format lock (timestamp only), as an older bridge writes it.
+  lock(String(Date.now()));
+  assert.equal(await daemonLockHeld(dir), true);
+  lock(String(longAgo));
+  assert.equal(await daemonLockHeld(dir), false);
+  // Holder known but its start time not: alive and young.
+  lock(`${Date.now()} ${process.pid} -`);
+  assert.equal(await daemonLockHeld(dir), true);
+  lock(`${longAgo} ${process.pid} -`);
+  assert.equal(await daemonLockHeld(dir), false);
 });

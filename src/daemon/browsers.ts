@@ -93,6 +93,22 @@ export class BrowserIndex {
     return idx;
   }
 
+  /**
+   * Give `key` the index a replaced daemon gave it, so tab ids carried over
+   * in a takeover handoff keep naming the same tabs. True when `key` now has
+   * exactly that index (already, or newly assigned because it was free).
+   */
+  adopt(key: BrowserKey, index: number): boolean {
+    const known = this.byKey.get(key);
+    if (known !== undefined) return known === index;
+    if (key === CHROME_KEY || !Number.isInteger(index) || index < 1 || index > ENGINE_INDEX_SLOTS)
+      return false;
+    if (this.byIndex.has(index)) return false;
+    this.byKey.set(key, index);
+    this.byIndex.set(index, key);
+    return true;
+  }
+
   keyOf(index: number): BrowserKey | undefined {
     return this.byIndex.get(index);
   }
