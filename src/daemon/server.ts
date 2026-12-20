@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   BridgeRequest,
+  BrowserChoice,
   BridgeResponse,
   ExtRequest,
   ExtMessage,
@@ -833,7 +834,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return sendExt(
           { kind: "fetch", req: req.req },
           undefined,
-          dataBrowserFor(client, req.req.url),
+          dataBrowserFor(client, req.browser, req.req.url),
         );
       }
       case "cookies": {
@@ -841,7 +842,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         return sendExt(
           { kind: "cookies", filter: req.filter },
           undefined,
-          dataBrowserFor(client, req.filter.url, req.filter.domain),
+          dataBrowserFor(client, req.browser, req.filter.url, req.filter.domain),
         );
       }
       case "open_tab": {
@@ -1030,16 +1031,25 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
   }
 
   /**
-   * Which browser a lease-free fetch/cookie read goes to. The engine browser
-   * when this session holds a lease on an engine tab of that host (that is
-   * the only way its cookies are reachable at all); otherwise the usual
-   * auto rule — chrome while connected, else this agent's engine browser.
+   * Which browser a lease-free fetch/cookie read goes to. A named browser
+   * ("chrome"/"engine") is that browser, with no fallback: a caller that must
+   * never read through the engine browser's profile can say so. Otherwise
+   * the engine browser when this session holds a lease on an engine tab of
+   * that host (that is the only way its cookies are reachable at all), else
+   * the usual auto rule — chrome while connected, else this agent's engine
+   * browser.
    */
   function dataBrowserFor(
     client: BridgeClient,
+    choice: BrowserChoice | undefined,
     url?: string,
     domain?: string,
   ): BrowserKey {
+    if (choice === "chrome" || choice === "engine") {
+      const r = resolveChoice(choice, client.hostBrowserId, isConnected);
+      if (!r.ok) throw new Error(r.error);
+      return r.key;
+    }
     if (!isValidHostBrowserId(client.hostBrowserId)) return CHROME_KEY;
     let host: string | undefined;
     try {

@@ -6,6 +6,7 @@ import {
   BridgeTabMeta,
   CHROME_ONLY_DAEMON_PROTOCOL,
   DAEMON_PROTOCOL_VERSION,
+  DATA_BROWSER_PROTOCOL_VERSION,
   DistributiveOmit,
   ExtCommand,
   TabId,
@@ -269,7 +270,7 @@ export class DaemonClient {
     }
   }
 
-  /** A pre-version daemon ignores `browser` and would silently act on the user's Chrome. */
+  /** An older daemon ignores `browser` where it is newer, and would silently act elsewhere. */
   private refuseEngineOnPreVersionDaemon(req: DistributiveOmit<BridgeRequest, "id">): void {
     if (
       this.daemonProtocolVersion === null &&
@@ -278,6 +279,20 @@ export class DaemonClient {
     ) {
       const e: any = new Error(
         "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (for example when the host application or this machine restarts); until then use browser:\"chrome\"",
+      );
+      e.kind = "daemon_outdated";
+      throw e;
+    }
+    // A daemon before protocol 6 ignores `browser` on fetch/cookies and would
+    // follow the auto rule. Without a host browser every read is Chrome's
+    // anyway, so only a pin it could break is refused.
+    if (
+      (req.type === "fetch" || req.type === "cookies") &&
+      (req.browser === "engine" || (req.browser === "chrome" && this.opts.hostBrowserId)) &&
+      (this.daemonProtocolVersion ?? 0) < DATA_BROWSER_PROTOCOL_VERSION
+    ) {
+      const e: any = new Error(
+        "the running browser daemon is too old to keep this request in one browser, so nothing was sent. It is replaced the next time it restarts (for example when the host application or this machine restarts); until then omit `browser` to let it choose",
       );
       e.kind = "daemon_outdated";
       throw e;

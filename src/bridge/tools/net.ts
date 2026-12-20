@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTool, ToolContext } from "../registry";
-import { CookieRecord, FetchResult } from "../../protocol";
+import { BrowserChoice, CookieRecord, FetchResult } from "../../protocol";
+import { DEFAULT_BROWSER_ENV, DefaultBrowser } from "../meta";
 import {
   downloadSaveToPathSchema,
   resolveDownloadSavePath,
@@ -28,7 +29,59 @@ function trimLoneHighSurrogate(s: string): string {
   return last >= 0xd800 && last <= 0xdbff ? s.slice(0, -1) : s;
 }
 
-export function registerNetTools(server: McpServer, ctx: ToolContext): void {
+/** `browser` for browser_fetch/browser_cookies; omitted = this server's default browser. */
+function dataBrowserSchema(defaultBrowser: DefaultBrowser) {
+  const omitted =
+    defaultBrowser === "auto"
+      ? `Omit for the default, "auto".`
+      : `Omit for the default here, "${defaultBrowser}".`;
+  return z
+    .enum(["auto", "chrome", "engine"])
+    .optional()
+    .describe(
+      `Which browser's cookies and network this uses. "chrome" = the user's own Chrome; "engine" = the host application's browser. A named browser is used with no fallback: if it is not connected the call fails and nothing is sent elsewhere. "auto" = the engine browser when you hold an engine tab of that host, else chrome when connected, else the engine browser. ${omitted}`,
+    );
+}
+
+/**
+ * Where a data read goes: the call's own `browser` wins, else this server's
+ * default. "auto" is left off the wire, so any daemon serves it unchanged.
+ */
+function pinFor(browser: BrowserChoice | undefined, defaultBrowser: DefaultBrowser): { browser?: BrowserChoice } {
+  const chosen = browser ?? defaultBrowser;
+  return chosen === "auto" ? {} : { browser: chosen };
+}
+
+/** Defaulted to the user's Chrome by this server's setting and Chrome is down: say so plainly. */
+async function sendData(
+  ctx: ToolContext,
+  req: Parameters<ToolContext["daemon"]["send"]>[0],
+  named: boolean,
+  defaultBrowser: DefaultBrowser,
+): Promise<unknown> {
+  try {
+    return await ctx.daemon.send(req);
+  } catch (err: any) {
+    if (!named && defaultBrowser === "chrome" && err?.kind === "extension_disconnected") {
+      const e: any = new Error(
+        `The user's Chrome is not connected, and this server is set to use it when a call names no browser (${DEFAULT_BROWSER_ENV}=chrome), so nothing was sent. Ask the user to open Chrome, or pass browser:"engine" to use the engine browser.`,
+      );
+      e.kind = err.kind;
+      e.recovery = err.recovery;
+      throw e;
+    }
+    throw err;
+  }
+}
+
+export function registerNetTools(
+  server: McpServer,
+  ctx: ToolContext,
+  opts: { defaultBrowser?: DefaultBrowser } = {},
+): void {
+  // Env BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER: where a read that names no
+  // browser goes, as for browser_open_tab. A call's own `browser` always wins.
+  const defaultBrowser = opts.defaultBrowser ?? "auto";
   // Coerce a JSON-encoded object string back to an object (some MCP hosts
   // stringify nested params on the wire), passing real objects through.
   const coerceRecord = (v: unknown): unknown => {
@@ -57,7 +110,7 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
       "Large bodies: without save_to_path the inline body is cut to max_inline_bytes (truncated:true). With save_to_path " +
       "the body is written to disk (fetchedTo) up to a 25 MB hard ceiling — a body past that is itself capped (truncated:true), " +
       "and the inline copy becomes a preview cut to max_inline_bytes (previewTruncated:true). Binary responses return bodyBase64. " +
-      "Engine browser: goes there when you hold a lease on an engine tab of that host, and only for the origins of engine tabs you hold (else not_agent_origin); a redirect to another origin is refused. While you hold an engine tab on a host, these requests go to the engine browser, so you cannot reach the user's Chrome cookies for that host through this tool.",
+      "Engine browser: only for the origins of engine tabs you hold (else not_agent_origin); a redirect to another origin is refused. Under auto, a host whose engine tab you hold is fetched in the engine browser; pass browser:\"chrome\" to use the user's Chrome for it.",
     annotations: {
       // A fetch can mutate server state (POST/PUT/DELETE) — not read-only, and
       // an arbitrary URL is open-world. Not idempotent (a POST repeats side effects).
@@ -106,6 +159,7 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
           "Cap on the inline body returned in the response. Larger bodies are cut (truncated:true); use save_to_path for the full body.",
         ),
       save_to_path: downloadSaveToPathSchema,
+      browser: dataBrowserSchema(defaultBrowser),
     },
     handler: async ({
       url,
@@ -116,10 +170,12 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
       timeout,
       max_inline_bytes,
       save_to_path,
+      browser,
     }) => {
       const willSave = save_to_path !== false;
-      const result = (await ctx.daemon.send({
+      const result = (await sendData(ctx, {
         type: "fetch",
+        ...pinFor(browser, defaultBrowser),
         req: {
           url,
           method,
@@ -130,7 +186,7 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
           maxInlineBytes: max_inline_bytes,
           save: willSave,
         },
-      })) as FetchResult;
+      }, !!browser, defaultBrowser)) as FetchResult;
 
       const out: Record<string, unknown> = { ...result };
       if (willSave) {
@@ -188,7 +244,7 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
       "that URL) or `domain` (all cookies for the domain); optionally `name` to filter. Returns session + persistent " +
       "cookies with {name, value, domain, path, secure, httpOnly, sameSite, session, expirationDate?}. " +
       "Read-only. CHIPS partitioned cookies are not returned (the default unpartitioned jar only). " +
-      "Engine browser: read there when you hold a lease on an engine tab of that host, and only cookies for the engine tabs you hold (else not_agent_origin). While you hold an engine tab on a host, you cannot read the user's Chrome cookies for that host through this tool.",
+      "Engine browser: only cookies for the engine tabs you hold (else not_agent_origin). Under auto, a host whose engine tab you hold is read in the engine browser; pass browser:\"chrome\" to read the user's Chrome cookies for it.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -212,17 +268,19 @@ export function registerNetTools(server: McpServer, ctx: ToolContext): void {
         .string()
         .optional()
         .describe("Filter to cookies with this exact name."),
+      browser: dataBrowserSchema(defaultBrowser),
     },
-    handler: async ({ url, domain, name }) => {
+    handler: async ({ url, domain, name, browser }) => {
       if (!url && !domain) {
         throw new Error(
           "browser_cookies requires at least one of `url` or `domain`",
         );
       }
-      return (await ctx.daemon.send({
+      return (await sendData(ctx, {
         type: "cookies",
         filter: { url, domain, name },
-      })) as CookieRecord[];
+        ...pinFor(browser, defaultBrowser),
+      }, !!browser, defaultBrowser)) as CookieRecord[];
     },
   });
 }

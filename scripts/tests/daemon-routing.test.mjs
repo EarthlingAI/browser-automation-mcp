@@ -1380,3 +1380,131 @@ test("wake: a caller joining a start in flight shares the one POST but keeps its
   assert.match(errD.message, /did not start within 0s of this call, which joined a start already in progress — retry/);
   assert.equal(posts, 1);
 });
+
+// ─── data reads pinned to one browser (protocol 6) ───────────────────
+
+test("live daemon: a named browser keeps fetch and cookies there, with no fallback", async (t) => {
+  const d = await startDaemon();
+  t.after(() => d.stop());
+  const chrome = fakeExtension(d.relay, "", [tab(11)]);
+  const engineA = fakeExtension(d.engineRelay, "engine:agent-a", [tab(11, "https://shared.test/a")], { claimable: [11] });
+  await Promise.all([chrome.opened, engineA.opened]);
+  const b = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION, hostBrowserId: "agent-a" });
+  t.after(() => b.close());
+  const engineTab = (await b.call({ type: "list_tabs", browser: "engine" })).result[0].id;
+  assert.equal((await b.call({ type: "switch_tab", tabId: engineTab })).ok, true);
+  const kinds = (ext, kind) => ext.requests.filter((r) => r.command.kind === kind).length;
+  const fetchReq = (url) => ({ url, method: "GET", credentials: "omit" });
+
+  // Auto (no browser): the held engine host is read in the engine browser, as before.
+  assert.equal((await b.call({ type: "fetch", req: fetchReq("https://shared.test/m.jpg") })).ok, true);
+  assert.equal(kinds(engineA, "fetch"), 1);
+  assert.equal(kinds(chrome, "fetch"), 0);
+  // "chrome" wins over the held engine tab of that host, for fetch and cookies.
+  assert.equal((await b.call({ type: "fetch", req: fetchReq("https://shared.test/m.jpg"), browser: "chrome" })).ok, true);
+  assert.equal((await b.call({ type: "cookies", filter: { url: "https://shared.test/" }, browser: "chrome" })).ok, true);
+  assert.equal(kinds(chrome, "fetch"), 1);
+  assert.equal(kinds(chrome, "cookies"), 1);
+  assert.equal(kinds(engineA, "fetch"), 1, "nothing more went to the engine browser");
+  // "engine" goes to the engine browser even for a host it holds no tab of
+  // (its own guard then decides the origin) while Chrome is connected.
+  assert.equal((await b.call({ type: "cookies", filter: { url: "https://elsewhere.test/" }, browser: "engine" })).ok, true);
+  assert.equal(kinds(engineA, "cookies"), 1);
+  assert.equal(kinds(chrome, "cookies"), 1);
+
+  // Chrome down: "chrome" fails extension_disconnected and nothing is sent to the
+  // engine browser; with no browser the same read falls to the engine browser.
+  chrome.ws.close();
+  await waitFor(async () => (await b.call({ type: "browser_state" })).result.chrome === false, 5000, "chrome gone");
+  const pinned = await b.call({ type: "fetch", req: fetchReq("https://other.test/m.jpg"), browser: "chrome" });
+  assert.equal(pinned.ok, false);
+  assert.equal(pinned.kind, "extension_disconnected");
+  assert.equal(kinds(engineA, "fetch"), 1, "no fallback to the engine browser");
+  assert.equal((await b.call({ type: "fetch", req: fetchReq("https://other.test/m.jpg") })).ok, true);
+  assert.equal(kinds(engineA, "fetch"), 2, "auto still falls back");
+
+  // A bridge without a host browser has no engine browser to name.
+  const plain = await fakeBridge(d.endpoint, { protocolVersion: DAEMON_PROTOCOL_VERSION });
+  t.after(() => plain.close());
+  const noEngine = await plain.call({ type: "cookies", filter: { url: "https://shared.test/" }, browser: "engine" });
+  assert.equal(noEngine.ok, false);
+  assert.match(noEngine.error, /no engine browser for this session/);
+  engineA.ws.close();
+});
+
+test("bridge: a browser pin on fetch/cookies is never sent to a daemon that would ignore it", async (t) => {
+  const { DaemonClient } = await import("../../dist/test-exports.mjs");
+  const stub = await stubDaemon((req) =>
+    req.type === "subscribe" ? { ok: true, protocolVersion: 5, pid: 1 } : { status: 200 },
+  );
+  t.after(() => stub.close());
+  const keep = async () => {
+    throw new Error("test: keep the old daemon");
+  };
+  const withHost = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint, {
+    hostBrowserId: "agent-a",
+    replaceDaemonFn: keep,
+  });
+  await withHost.connect();
+  t.after(() => withHost.close());
+  for (const browser of ["chrome", "engine"]) {
+    const err = await withHost.send({ type: "fetch", req: { url: "https://a.test/" }, browser }).catch((e) => e);
+    assert.equal(err.kind, "daemon_outdated", browser);
+  }
+  const ck = await withHost.send({ type: "cookies", filter: { url: "https://a.test/" }, browser: "chrome" }).catch((e) => e);
+  assert.equal(ck.kind, "daemon_outdated");
+  assert.equal(stub.seen.filter((x) => /:(fetch|cookies)$/.test(x)).length, 0, "nothing was sent");
+  // Unpinned reads still go, as before.
+  assert.deepEqual(await withHost.send({ type: "fetch", req: { url: "https://a.test/" } }), { status: 200 });
+  // Without a host browser every read is Chrome's, so a chrome pin is harmless on any daemon.
+  const plain = new DaemonClient(stub.endpoint, "agent", async () => stub.endpoint, { replaceDaemonFn: keep });
+  await plain.connect();
+  t.after(() => plain.close());
+  assert.deepEqual(await plain.send({ type: "fetch", req: { url: "https://a.test/" }, browser: "chrome" }), { status: 200 });
+  assert.equal((await plain.send({ type: "fetch", req: { url: "https://a.test/" }, browser: "engine" }).catch((e) => e)).kind, "daemon_outdated");
+});
+
+test("fetch/cookies tools: the call's browser wins, else the server default; auto stays off the wire", async () => {
+  const { registerNetTools } = await import("../../dist/test-exports.mjs");
+  const make = (defaultBrowser, fail) => {
+    const tools = new Map();
+    const server = { registerTool: (name, def, handler) => tools.set(name, { def, handler }) };
+    const sent = [];
+    const daemon = {
+      sessionId: "s",
+      send: async (req) => {
+        sent.push(req);
+        if (fail) {
+          const e = new Error("extension not connected");
+          e.kind = "extension_disconnected";
+          throw e;
+        }
+        return req.type === "cookies" ? [] : { status: 200, ok: true, body: "" };
+      },
+      takeEnv: () => undefined,
+      takeTab: () => undefined,
+    };
+    registerNetTools(server, { daemon, session: {} }, { defaultBrowser });
+    return { fetch: tools.get("browser_fetch"), cookies: tools.get("browser_cookies"), sent };
+  };
+  for (const [def, want] of [["auto", undefined], ["chrome", "chrome"], ["engine", "engine"]]) {
+    const { fetch, cookies, sent } = make(def);
+    await fetch.handler({ url: "https://a.test/", save_to_path: false });
+    await cookies.handler({ url: "https://a.test/" });
+    assert.deepEqual(sent.map((r) => r.browser), [want, want], `default ${def}`);
+    assert.ok(sent.every((r) => def !== "auto" || !("browser" in r)), "auto is not sent");
+    await fetch.handler({ url: "https://a.test/", save_to_path: false, browser: "chrome" });
+    await cookies.handler({ url: "https://a.test/", browser: "chrome" });
+    assert.deepEqual(sent.slice(2).map((r) => r.browser), ["chrome", "chrome"], "the call's own browser wins");
+  }
+  const desc = (def) => make(def).fetch.def.inputSchema.browser.description;
+  assert.match(desc("auto"), /no fallback/);
+  assert.match(desc("auto"), /Omit for the default, "auto"/);
+  assert.match(desc("chrome"), /Omit for the default here, "chrome"/);
+  // Default chrome with Chrome down: a plain error naming the setting.
+  const down = make("chrome", true);
+  const res = await down.fetch.handler({ url: "https://a.test/", save_to_path: false });
+  assert.equal(res.isError, true);
+  assert.match(JSON.parse(res.content.at(-1).text).error, /this server is set to use it when a call names no browser/);
+  assert.match(serverInstructions(true), /browser_fetch and browser_cookies take the same `browser`/);
+});

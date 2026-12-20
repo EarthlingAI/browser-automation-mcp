@@ -55,7 +55,7 @@ export function registerTabTools(
     action: "tab",
     title: "List browser tabs",
     description:
-      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
       `With browser:"engine", when the engine browser is not running the host application may start it first and the call waits until it is ready — up to ${HOST_BROWSER_START_LIMIT_MS / 1000} s; without \`browser\` nothing is started and only connected browsers are listed.`,
     annotations: {
       readOnlyHint: true,
@@ -117,7 +117,7 @@ export function registerTabTools(
         .int()
         .optional()
         .describe(
-          "Open into this specific browser window (from browser_list_tabs). Omit for the current/focused window — the default that suits almost every call.",
+          "Open into this Chrome window (the windowId of a tab browser_list_tabs lists with browser \"chrome\"; the engine browser has no windows to choose). Omit for the current/focused window — the default that suits almost every call.",
         ),
       incognito: z
         .preprocess(coerceBoolean, z.boolean().default(false))

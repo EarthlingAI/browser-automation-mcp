@@ -45,7 +45,7 @@ async function buildServer(opts: BridgeOptions): Promise<{ server: McpServer; da
   registerTabTools(server, ctx, { defaultBrowser: opts.defaultBrowser });
   registerObserveTools(server, ctx);
   registerInteractTools(server, ctx);
-  registerNetTools(server, ctx);
+  registerNetTools(server, ctx, { defaultBrowser: opts.defaultBrowser });
   return { server, daemon };
 }
 

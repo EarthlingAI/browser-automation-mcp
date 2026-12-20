@@ -243,8 +243,13 @@ export type BridgeRequest =
    * daemon's own — an older or equal bridge can never take a daemon down.
    */
   | { id: string; type: "shutdown"; reason?: string }
-  | { id: string; type: "fetch"; req: FetchReq }
-  | { id: string; type: "cookies"; filter: CookieFilter }
+  /**
+   * Lease-free data reads. `browser` "chrome"/"engine" keeps the call in that
+   * browser (protocol 6+); absent or "auto" = the engine browser when this
+   * session holds an engine tab of that host, else chrome while connected.
+   */
+  | { id: string; type: "fetch"; req: FetchReq; browser?: BrowserChoice }
+  | { id: string; type: "cookies"; filter: CookieFilter; browser?: BrowserChoice }
   /**
    * Close a tab. Another session's tab is refused `tab_leased` (as a claim
    * is) unless `force`, which the bridge sends only with a `reason`.
@@ -794,8 +799,14 @@ export const ENGINE_EXT_PORT_DEFAULT = 9224;
  *       that just dropped waits for its reconnection (bounded by the call's
  *       deadline) instead of the bridge resending after a sleep.
  *       Wire-additive.
+ *   6 — fetch and cookies honour `browser`: "chrome" or "engine" keeps the
+ *       read in that browser with no fallback (an older daemon ignores the
+ *       field and would follow the auto rule). Wire-additive.
  */
-export const DAEMON_PROTOCOL_VERSION = 5;
+export const DAEMON_PROTOCOL_VERSION = 6;
+
+/** First daemon protocol whose fetch/cookies honour `browser`. */
+export const DATA_BROWSER_PROTOCOL_VERSION = 6;
 
 /**
  * The daemon protocol a bridge WITHOUT a host browser id needs. A bridge
