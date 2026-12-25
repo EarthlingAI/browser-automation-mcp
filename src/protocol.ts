@@ -91,7 +91,8 @@ export type TabEnvEvent =
       kind: "popup";
       /** The tab the popup opened as. */
       tabId: TabId;
-      url: string;
+      /** Sent by the extension; never reaches a tool result (bridge/other-tabs.ts). */
+      url?: string;
       /** True when the extension restored focus to the previously-active tab. */
       restoredFocus: boolean;
       /**
@@ -291,20 +292,8 @@ export type BridgeRequest =
 
 // ─── daemon → bridge ────────────────────────────────────────────────
 
-/**
- * Acted tab's identity, stamped by the daemon onto every `exec` response from
- * its `tabsCache` (no extra round trip). The bridge reads it via
- * `DaemonClient.takeTab()` to fill the automation-run surface member's
- * `target` (URL host); the title stays in the bridge. Omitted when the tab is unknown to the
- * cache. Lean-by-construction: never sent for non-exec responses.
- */
-export interface BridgeTabMeta {
-  url: string;
-  title: string;
-}
-
 export type BridgeResponse =
-  | { id: string; ok: true; result: unknown; env?: TabEnvState; tab?: BridgeTabMeta }
+  | { id: string; ok: true; result: unknown; env?: TabEnvState }
   | {
       id: string;
       ok: false;
@@ -315,7 +304,6 @@ export type BridgeResponse =
       recovery?: string;
       kind?: string;
       env?: TabEnvState;
-      tab?: BridgeTabMeta;
     };
 
 /**

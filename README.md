@@ -49,7 +49,7 @@ All tools are prefixed `browser_*`. Action tools (any tool that mutates the page
 
 #### `browser_list_tabs` (read-only)
 
-List open tabs in every browser this session can reach (or one, with `browser`). Returns `id`, `url`, `windowId`, `active`, `leasedBy`, `incognito`, `browser`. In the engine browser only the pages this agent may use are listed. Lease-free. `url` is the site only and there is no title — see [Other tabs' details](#other-tabs-details).
+List open tabs in every browser this session can reach (or one, with `browser`). Returns `id`, `page`, `windowId`, `active`, `leasedBy`, `incognito`, `browser`. In the engine browser only the pages this agent may use are listed. Lease-free. There is no address or title; `page` is only the kind of page — see [Other tabs' details](#other-tabs-details).
 
 | Parameter | Type   | Default  | Description                                       |
 | --------- | ------ | -------- | ------------------------------------------------- |
@@ -600,7 +600,7 @@ browser-automation-mcp/
 │   │   ├── client.ts         # Daemon client over loopback TCP (one recover-and-resend on a lost connection, only for requests harmless to repeat)
 │   │   ├── registry.ts       # Tool registration + per-session ref registry + settle plumbing + envelope helpers + per-tab environment stamping + automation-run surface member
 │   │   ├── session.ts        # Per-bridge session state (lastSnapshotRefs, lastLeasedTab, isStale)
-│   │   ├── other-tabs.ts     # What a result may say about a tab the call was not about (site, id)
+│   │   ├── other-tabs.ts     # What a result may say about a tab the call was not about (ids, flags, page kind)
 │   │   ├── call.ts           # State of one tool call (its tab, environment, settle), kept apart from overlapping calls
 │   │   ├── wake.ts           # Host browser wake on demand: which calls need it, the wake POST, the one start limit
 │   │   └── tools/
@@ -662,7 +662,7 @@ browser-automation-mcp/
         ├── registry.test.mjs          # populateRefs + resolveRef (no-snapshot / fresh-miss / non-evicting / liveness-probe paths)
         ├── replay.test.mjs            # replaySnapshot — visual params replayed; save_to_path/save_tree_to_path/scope never replayed
         ├── other-tab-secrets.test.mjs # End to end (real bridge + daemon, fake extension): no tool result shows another tab's secrets
-        ├── other-tabs.test.mjs        # The address, result and event cuts behind it
+        ├── other-tabs.test.mjs        # The result and event cuts behind it
         ├── resize.test.mjs            # browser_resize bridge wiring (forwards resize ExtCommand, leased-tab fallback)
         ├── serialize.test.mjs         # serializeTree compact-outline grammar (flags, value, values-collapse, escaping, nesting)
         ├── diff.test.mjs              # serializeDiff — added/removed/changed classification + Δ-header grammar + numeric-ref sort
@@ -763,13 +763,13 @@ B: browser_switch_tab tabId=42 force=true reason="urgent task"
 
 #### Other tabs' details
 
-Titles, addresses and error texts can hold a sign-in code or token in any form, ordinary words included, and a tool result stays in the agent's transcript. So a result never passes on text from a tab the call did not ask to read, and nothing tries to judge whether a text looks secret (`src/bridge/other-tabs.ts`):
+Titles, addresses and error texts can hold a sign-in code or token in any form and any part, the host included, and a tool result stays in the agent's transcript. So a result never passes on text from a tab the call did not ask to read, and nothing tries to judge which text is safe (`src/bridge/other-tabs.ts`):
 
-- `browser_list_tabs` has no title. `url` is the site: the registered domain, plus common subdomains such as `mail` or `docs`. Every other part is shown as `…` (`https://mail.example.com/…`, `https://….github.io/`), including one-word and private hosts, IP addresses and ports (loopback is shown whole) and anything after an unusual scheme. This holds for tabs the session holds too.
-- To find a tab, use `query`: it matches the full address and title. To read one, claim it and call `browser_snapshot`.
+- `browser_list_tabs` shows no title or address, for tabs the session holds too. `page` is one of five fixed words told by the address scheme: `web`, `browser` (`about:`, `chrome:`), `extension`, `file` or `other`.
+- To find a tab, use `query`: it matches the full address and title, so the ids returned are the tabs that match. To read one, claim it and call `browser_snapshot`.
 - `previousActiveTab` is the id alone, and `previousActiveTabError` is a fixed text.
-- A popup event's `url` is the site. The popup is leased to the session, so a snapshot of it shows the rest.
-- `surface.target` appears only on success and only when the whole host can be shown. `surface` has no page title.
+- A popup event gives the new tab's id only. The popup is leased to the session, so a snapshot shows what it is.
+- `surface` names no page, not even the tab acted on: acting on a tab, such as putting the user's own back in front, is not asking to read it.
 - An action's auto-snapshot and `environment` are of the tab that call acted on. Calls in one session can overlap, so each keeps its own (`src/bridge/call.ts`), and an omitted `tabId` means the current tab as it was when the call started.
 - Errors about an unknown ref list nearby ref ids without their names, because the refs may be of a tab since released.
 
@@ -795,7 +795,7 @@ Every tool response can carry an `environment` field reporting what happened in 
 
 Two kinds of state, with different lifetimes:
 
-- **Events** (`events[]`) — things that *happened*: a dialog auto-answered (`kind:"dialog"` — type, message, the disposition used, and whether it was armed or the safe-default), a popup opened (`kind:"popup"` — new tab id, site, whether focus was restored and the lease claimed). Reported **once** on the next tool response for that tab, then drained.
+- **Events** (`events[]`) — things that *happened*: a dialog auto-answered (`kind:"dialog"` — type, message, the disposition used, and whether it was armed or the safe-default), a popup opened (`kind:"popup"` — new tab id, whether focus was restored and the lease claimed). Reported **once** on the next tool response for that tab, then drained.
 - **Standing states** — things that *are*: `fileChooser` (an intercepted file chooser is waiting — fulfil with targetless `browser_upload`), `attachBlocked` (the debugger can't attach — includes the error and any conflicting extension origins; `browser_evaluate` transparently falls back to a MAIN-world script). Re-stamped on **every** response until the condition clears.
 
 The field appears on success *and* error envelopes (a command can fail *because* of what env reports), is per-tab (multi-tab work returns an array of per-tab reports), and dies with the lease — a new lease never inherits a prior session's env state. Standing modal conditions (`fileChooser`, `attachBlocked`, a DOM/ARIA modal or open native dialog in the tree) also lead the next snapshot outline as `NOTE:` lines, so they're visible even if you skipped reading `environment`.
@@ -831,7 +831,7 @@ Tool responses are lean single-line JSON. List-style tools (`browser_list_tabs`,
 
 ### Automation-run surface member (reserved first member)
 
-Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in Chrome · example.com · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
+Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in Chrome · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
 
 ```jsonc
 {
@@ -840,7 +840,6 @@ Every tool result's JSON object — success **and** error — begins with a rese
     "app": "Chrome",               // always "Chrome"
     "action": "snapshot",          // static per tool: navigate | click | type | scroll |
                                    //   key | snapshot | tab | upload | wait | other
-    "target": "example.com",       // acted tab's URL host — omitted when unknown
     "screenshot": "C:\\...\\shot.jpg" // absolute path, ONLY when save_to_path wrote a file
   },
   // …the existing payload follows…
@@ -848,7 +847,7 @@ Every tool result's JSON object — success **and** error — begins with a rese
 ```
 
 - `action` is fixed per tool definition (owned by the host application that consumes the surface; the MCP mirrors those literals).
-- `target` comes from the acted tab (the daemon stamps its address onto the `exec` response from `tabsCache`), on success and only when the whole host can be shown ([Other tabs' details](#other-tabs-details)). Tools that do no `exec` — `browser_list_tabs`, `browser_open_tab`, `browser_close_tab`, `browser_switch_tab`, `browser_release_tab`, `browser_fetch`, `browser_cookies` — omit it.
+- The contract's optional `target` and `title` are never sent ([Other tabs' details](#other-tabs-details)).
 - `screenshot` is the absolute file path (never a data URL) and appears only when `save_to_path` actually wrote a file.
 - Optional keys are omitted rather than sent null/empty. When a payload is a primitive or array, it is wrapped under `result` so the `surface` member always leads an object.
 
@@ -882,7 +881,7 @@ Every tool result's JSON object — success **and** error — begins with a rese
 **Success (primitive from `browser_evaluate`):**
 
 ```json
-{ "surface": { "kind": "automation", "app": "Chrome", "action": "other", "target": "example.com" }, "result": "https://example.com/page" }
+{ "surface": { "kind": "automation", "app": "Chrome", "action": "other" }, "result": "https://example.com/page" }
 ```
 
 The wrapper detects primitives and arrays and wraps them under `result` rather than spreading (spreading `"abc"` produces `{0:"a",1:"b",2:"c"}`) — and this wrap is also what lets the reserved `surface` member lead an object even when the payload is a bare string.

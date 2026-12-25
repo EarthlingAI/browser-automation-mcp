@@ -1317,7 +1317,6 @@ test("default browser: auto, chrome or engine; anything else fails plainly at st
         return { id: 1, browser: req.browser };
       },
       takeEnv: () => undefined,
-      takeTab: () => undefined,
     };
     registerTabTools(server, { daemon, session: {} }, { defaultBrowser });
     return { open: tools.get("browser_open_tab"), sent };
@@ -1492,7 +1491,6 @@ test("fetch/cookies tools: the call's browser wins, else the server default; aut
         return req.type === "cookies" ? [] : { status: 200, ok: true, body: "" };
       },
       takeEnv: () => undefined,
-      takeTab: () => undefined,
     };
     registerNetTools(server, { daemon, session: {} }, { defaultBrowser });
     return { fetch: tools.get("browser_fetch"), cookies: tools.get("browser_cookies"), sent };

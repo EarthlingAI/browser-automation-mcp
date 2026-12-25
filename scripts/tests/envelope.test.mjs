@@ -179,54 +179,6 @@ test("toolResult: a count-wrapped list result still leads with the surface membe
   assert.equal(decoded.count, 2);
 });
 
-test("toolResult: target is the acted tab's URL host; its page title is never shown", () => {
-  const env = toolResult(
-    {},
-    undefined,
-    undefined,
-    undefined,
-    "navigate",
-    { url: "https://example.test:8443/dash?x=1#frag", title: "Dashboard — Example" },
-  );
-  const decoded = parseText(env);
-  assert.equal(decoded.surface.target, "example.test:8443");
-  assert.equal("title" in decoded.surface, false, "a page title never rides on a result");
-});
-
-test("toolResult: target is OMITTED (never null) when no tab is supplied", () => {
-  const env = toolResult({}, undefined, undefined, undefined, "click");
-  const decoded = parseText(env);
-  assert.equal("target" in decoded.surface, false);
-  assert.equal("title" in decoded.surface, false);
-});
-
-test("toolResult: a tab with no title still gives its target", () => {
-  const env = toolResult(
-    {},
-    undefined,
-    undefined,
-    undefined,
-    "navigate",
-    { url: "https://example.test/", title: "" },
-  );
-  const decoded = parseText(env);
-  assert.equal(decoded.surface.target, "example.test");
-  assert.equal("title" in decoded.surface, false);
-});
-
-test("toolResult: target is omitted when the acted tab's url does not parse", () => {
-  const env = toolResult(
-    {},
-    undefined,
-    undefined,
-    undefined,
-    "navigate",
-    { url: "not-a-url", title: "Whatever" },
-  );
-  const decoded = parseText(env);
-  assert.equal("target" in decoded.surface, false, "unparsable url must not throw or leak a bogus host");
-});
-
 test("toolResult: screenshot appears only when the payload actually wrote a file (savedTo present)", () => {
   const withSave = toolResult({ savedTo: "/tmp/out/shot.png" }, undefined, undefined, undefined, "snapshot");
   assert.equal(parseText(withSave).surface.screenshot, "/tmp/out/shot.png");
@@ -250,7 +202,6 @@ test("toolError: surface member leads the error envelope too, alongside structur
     err,
     undefined,
     "click",
-    { url: "https://example.test/app", title: "App" },
   );
   const decoded = parseText(env);
   assert.deepEqual(Object.keys(decoded), ["surface", "error", "kind"]);
@@ -258,12 +209,11 @@ test("toolError: surface member leads the error envelope too, alongside structur
     kind: "automation",
     app: "Chrome",
     action: "click",
-    target: "example.test",
   });
 });
 
 test("toolError: the surface member never carries a screenshot field (an errored call wrote no file)", () => {
-  const env = toolError(new Error("boom"), undefined, "snapshot", { url: "https://x.test/", title: "X" });
+  const env = toolError(new Error("boom"), undefined, "snapshot");
   assert.equal("screenshot" in parseText(env).surface, false);
 });
 

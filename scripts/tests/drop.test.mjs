@@ -37,8 +37,6 @@ function setup(responses = []) {
         throw new Error(`unexpected daemon.exec call: ${command.kind}`);
       return queue.shift();
     },
-    // Acted-tab identity for the surface member's target/title.
-    takeTab: () => ({ url: "https://uploads.test/dropzone", title: "Dropzone" }),
   };
   const callbacks = new Map();
   const server = {
@@ -74,15 +72,13 @@ test("drop reads files off disk and forwards a drop ExtCommand", async () => {
     assert.equal(f.name, "hello.txt");
     assert.equal(f.mimeType, "text/plain");
     assert.equal(Buffer.from(f.dataBase64, "base64").toString(), "drop me");
-    // browser_drop's static action is "click" — surface leads with the acted
-    // tab's host/title.
+    // browser_drop's static action is "click" — the surface member leads.
     const decoded = parse(res);
     assert.deepEqual(Object.keys(decoded)[0], "surface");
     assert.deepEqual(decoded.surface, {
       kind: "automation",
       app: "Chrome",
       action: "click",
-      target: "uploads.test",
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

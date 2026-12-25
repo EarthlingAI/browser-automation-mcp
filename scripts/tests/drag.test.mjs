@@ -38,8 +38,6 @@ function setup(responses = [], refs = ["1", "2"]) {
         throw new Error(`unexpected daemon.exec call: ${command.kind}`);
       return queue.shift();
     },
-    // Acted-tab identity for the surface member's target/title.
-    takeTab: () => ({ url: "https://lists.test/board", title: "Sortable List" }),
   };
   const callbacks = new Map();
   const server = {
@@ -75,14 +73,13 @@ test("drag forwards a single drag ExtCommand carrying ref/targetRef/mechanism", 
   assert.equal(calls[0].command.targetRef, "2");
   assert.equal(calls[0].command.mechanism, "pointer");
   // The result envelope leads with the surface member — browser_drag's
-  // static action is "click" — and stamps the acted tab's host/title.
+  // static action is "click".
   const decoded = parse(res);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
     app: "Chrome",
     action: "click",
-    target: "lists.test",
   });
 });
 

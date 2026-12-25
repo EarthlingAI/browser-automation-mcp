@@ -56,7 +56,7 @@ export function registerTabTools(
     action: "tab",
     title: "List browser tabs",
     description:
-      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, windowId, active, incognito, browser, and leasedBy. So that no tab's sign-in codes or tokens reach you, there is no title and url is only the site, with … for each part cut. Find a tab with `query`, which matches the full address and title; to read one, claim it and snapshot it. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, page, windowId, active, incognito, browser, and leasedBy. So that no tab's sign-in codes or tokens reach you, titles and addresses are left out: page is only the kind (web, browser, extension, file or other). Find a tab with `query`, e.g. a site name: it matches the full address and title, and the ids returned are the tabs that match. To read one, claim it and snapshot it. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
       `With browser:"engine", when the engine browser is not running the host application may start it first and the call waits until it is ready — up to ${HOST_BROWSER_START_LIMIT_MS / 1000} s; without \`browser\` nothing is started and only connected browsers are listed.`,
     annotations: {
       readOnlyHint: true,
@@ -68,7 +68,7 @@ export function registerTabTools(
       query: z
         .string()
         .optional()
-        .describe("Substring filter on the full title/URL, which the result does not show (case-insensitive)."),
+        .describe("Site name, address part or title words to find a tab by: a case-insensitive substring of its full title or URL, neither of which the result shows."),
       browser: listBrowserSchema,
     },
     handler: async ({ query, browser }) => {

@@ -3,55 +3,29 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { siteOnly, reduceResult, reduceEnv, reduceTabMeta } from "../../dist/test-exports.mjs";
+import { pageKind, reduceResult, reduceEnv } from "../../dist/test-exports.mjs";
 
-test("an address is reduced to its public site, and a cut is always visible", () => {
+test("an address is reduced to one of five fixed words", () => {
   for (const [url, expected] of [
-    ["https://app.test/", "https://app.test/"],
-    ["https://app.test", "https://app.test/"],
-    ["https://app.test/a/b", "https://app.test/…"],
-    ["https://app.test/?code=x", "https://app.test/…"],
-    ["https://app.test/#access_token=x", "https://app.test/…"],
-    ["https://user:pw@app.test/", "https://app.test/…"],
-    ["https://app.test:48291/", "https://app.test:…/"],
-    // Subdomains: common words tell sites apart, anything else is cut.
-    ["https://mail.example.com/", "https://mail.example.com/"],
-    ["https://hunter.example.com/", "https://….example.com/"],
-    ["https://docs.hunter.example.com/", "https://….example.com/"],
-    ["https://hunter.docs.example.com/", "https://….docs.example.com/"],
-    ["https://hunter.github.io/", "https://….github.io/"],
-    ["https://shop.example.com.au/x", "https://shop.example.com.au/…"],
-    ["https://hunter.example.co.uk/", "https://….example.co.uk/"],
-    ["https://hunter.unlisted.zz/", "https://….unlisted.zz/"],
-    // Hosts nobody registers publicly.
-    ["http://hunter/", "http://…/"],
-    ["http://hunter.local/", "http://….local/"],
-    ["http://hunter.onion/", "http://….onion/"],
-    ["http://2130706499/", "http://…/"],
-    ["http://10.1.2.3:8080/", "http://…:…/"],
-    ["http://[2001:db8::1]/", "http://…/"],
-    ["http://localhost:3000/x", "http://localhost:3000/…"],
-    ["http://127.0.0.1:3000/", "http://127.0.0.1:3000/"],
-    // Other schemes.
-    ["about:blank", "about:blank"],
-    ["about:blank#hunter", "about:…"],
-    ["about:hunter", "about:…"],
-    ["chrome://newtab/", "chrome://newtab/"],
-    ["chrome://hunter/", "chrome:…"],
-    ["chrome-extension://hunter/page.html?t=x", "chrome-extension:…"],
-    ["file:///C:/hunter.txt", "file:…"],
-    ["data:text/html,hunter", "data:…"],
-    ["blob:https://app.test/hunter", "blob:…"],
-    ["view-source:https://app.test/?code=hunter", "view-source:…"],
-    ["web+hunter:hunter", "…"],
-    ["hunter:", "…"],
-    ["ws://hunter.test/", "…"],
-    ["not an address", "…"],
-    ["", ""],
-    [undefined, ""],
-    [{ hunter: 1 }, ""],
+    ["https://hunter.example/", "web"],
+    ["http://localhost:48291/hunter", "web"],
+    ["HTTPS://hunter.office/", "web"],
+    ["about:blank", "browser"],
+    ["about:hunter", "browser"],
+    ["chrome://hunter/", "browser"],
+    ["chrome-extension://hunter/page.html?t=x", "extension"],
+    ["file:///C:/hunter.txt", "file"],
+    ["data:text/html,hunter", "other"],
+    ["blob:https://app.test/hunter", "other"],
+    ["web+hunter:hunter", "other"],
+    ["hunter:", "other"],
+    ["constructor:hunter", "other"],
+    ["hunter", "other"],
+    ["", "other"],
+    [undefined, "other"],
+    [{ hunter: 1 }, "other"],
   ])
-    assert.equal(siteOnly(url), expected, String(url));
+    assert.equal(pageKind(url), expected, String(url));
 });
 
 test("results are reduced by what the call was about", () => {
@@ -72,7 +46,7 @@ test("results are reduced by what the call was about", () => {
   const leasedBy = { sessionId: "s", since: 1 };
   assert.deepEqual(
     reduceResult({ type: "list_tabs" }, [{ ...own, windowId: 1, active: true, browser: "chrome", leasedBy, pendingUrl: "https://x.test/hunter" }]),
-    [{ id: 9, url: "https://docs.test/…", windowId: 1, active: true, incognito: false, browser: "chrome", leasedBy }],
+    [{ id: 9, page: "web", windowId: 1, active: true, incognito: false, browser: "chrome", leasedBy }],
   );
   // A page's own data is never rewritten, whatever it is shaped like.
   const evaluated = { previousActiveTab, url: own.url };
@@ -85,14 +59,7 @@ test("pop-ups are reduced; other events pass through", () => {
   const popup = { kind: "popup", tabId: 7, url: "https://idp.test/a?r=x", restoredFocus: true, leased: true };
   assert.deepEqual(reduceEnv({ userActed: true, events: [dialog, { ...popup, title: "hunter" }] }), {
     userActed: true,
-    events: [dialog, { ...popup, url: "https://idp.test/…" }],
+    events: [dialog, { kind: "popup", tabId: 7, restoredFocus: true, leased: true }],
   });
   assert.equal(reduceEnv(undefined), undefined);
-});
-
-test("the acted tab is named by site only, and not at all when its host is cut", () => {
-  assert.deepEqual(reduceTabMeta({ url: "https://m.test/hunter", title: "hunter" }), { url: "https://m.test/…", title: "" });
-  assert.equal(reduceTabMeta({ url: "https://hunter.github.io/", title: "x" }), undefined);
-  assert.equal(reduceTabMeta({ url: "chrome://settings/", title: "x" }), undefined);
-  assert.equal(reduceTabMeta(undefined), undefined);
 });

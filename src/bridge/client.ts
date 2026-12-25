@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import {
   BridgeRequest,
   BridgeResponse,
-  BridgeTabMeta,
   CHROME_ONLY_DAEMON_PROTOCOL,
   DAEMON_DRAINING_KIND,
   DAEMON_DRAINING_MESSAGE,
@@ -15,7 +14,7 @@ import {
   TabEnvState,
 } from "../protocol";
 import { currentCall, ToolCall } from "./call";
-import { reduceEnv, reduceResult, reduceTabMeta } from "./other-tabs";
+import { reduceEnv, reduceResult } from "./other-tabs";
 import { mayTargetEngine, targetsEngine, wakeHostBrowser } from "./wake";
 
 /** First daemon protocol with browser_state + await_engine (host browser wake). */
@@ -439,14 +438,6 @@ export class DaemonClient {
     return (currentCall() ?? this.outsideCalls).env.get(tabId);
   }
 
-  /** Consume-once identity of the tab this tool call acted on, for the surface member. */
-  takeTab(): BridgeTabMeta | undefined {
-    const call = currentCall() ?? this.outsideCalls;
-    const tab = call.acted;
-    call.acted = undefined;
-    return tab;
-  }
-
   private sendOnce(
     req: DistributiveOmit<BridgeRequest, "id">,
   ): Promise<unknown> {
@@ -467,11 +458,6 @@ export class DaemonClient {
         // Env riding on the daemon response (exec only). Both paths — an
         // errored action still surfaces what happened in the environment.
         if (req.type === "exec") this.noteEnv(call, req.tabId, reduceEnv(msg.env));
-        // Acted-tab identity for the surface member (exec only). Never on an
-        // error: a refused call's tab is not this session's to describe.
-        // Later hops on the same tool call overwrite — the last exec is the
-        // acted tab (its auto-snapshot / probes run on the same tab).
-        if (req.type === "exec") call.acted = msg.ok ? reduceTabMeta(msg.tab) : undefined;
         if (msg.ok) resolve(reduceResult(req, msg.result));
         else {
           const err: any = new Error(msg.error);

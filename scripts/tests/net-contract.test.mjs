@@ -40,7 +40,6 @@ function setup({ responses = [] } = {}) {
   const daemon = {
     sessionId: "test-net-contract",
     takeEnv: () => undefined,
-    takeTab: () => undefined,
     peekEnv: () => undefined,
     async send(command) {
       sends.push(command);
@@ -258,26 +257,19 @@ test("cookies: domain + name filter both ride the wire", async () => {
   assert.equal("tabId" in sends[0], false, "lease-free: no tab on the wire");
 });
 
-// ─── 4. surface member — lease-free tools carry no target/title ────
+// ─── 4. surface member ────
 //
-// browser_fetch and browser_cookies call `ctx.daemon.send(...)`, never
-// `ctx.daemon.exec(tabId, ...)` — so a real DaemonClient never stamps
-// `pendingTab` for them, so `takeTab()` reports nothing to attribute. The mock
-// implements the complete DaemonClient surface and returns undefined here,
-// matching a real daemon after a lease-free call. Both tools' static action is
-// "other".
+// Both tools' static action is "other".
 
-test("fetch: result envelope leads with surface (action:other) and omits target/title (lease-free)", async () => {
+test("fetch: result envelope leads with surface (action:other)", async () => {
   const { callbacks } = setup({ responses: [{ status: 200, ok: true, body: "hi" }] });
   const res = await callbacks.get("browser_fetch")(fetchArgs());
   const decoded = parse(res);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, { kind: "automation", app: "Chrome", action: "other" });
-  assert.equal("target" in decoded.surface, false);
-  assert.equal("title" in decoded.surface, false);
 });
 
-test("cookies: result envelope leads with surface (action:other) and omits target/title (lease-free)", async () => {
+test("cookies: result envelope leads with surface (action:other)", async () => {
   const { callbacks } = setup({ responses: [[]] });
   const res = await callbacks.get("browser_cookies")({ domain: "e.test" });
   const decoded = parse(res);

@@ -39,6 +39,9 @@ const CREATED = 8;
 const WORDS = 9; // recovery words in the title, a capability in the subdomain
 const CUSTOM = 10; // an app-specific scheme
 const INTRANET = 11; // a one-word host
+const DOMAIN = 12; // a code as the registered domain itself
+const OFFICE = 13; // the same under another public ending
+const PORT = 14; // a code as a loopback port
 
 const SECRETS = [
   "482913",
@@ -59,6 +62,8 @@ const SECRETS = [
   "customschemetoken",
   "onewordhost",
   "focuslookuptext",
+  "plantedcode",
+  "48291",
 ];
 
 const tab = (id, url, title, extra = {}) => ({ id, url, title, windowId: 1, active: false, incognito: false, ...extra });
@@ -72,6 +77,9 @@ const initialTabs = () => [
   tab(WORDS, "https://quietharbour.preview.test/", "Recovery words: maple river lantern, pin k7q"),
   tab(CUSTOM, "web+auth:customschemetoken", "about:customschemetoken"),
   tab(INTRANET, "http://onewordhost/", ""),
+  tab(DOMAIN, "https://plantedcode.example/", ""),
+  tab(OFFICE, "https://plantedcode.office/", ""),
+  tab(PORT, "http://localhost:48291/", ""),
 ];
 const popupTab = () => tab(POPUP, "https://idp.test/authorize?request=popup-Rq19#popupfragment", "", { active: true });
 
@@ -230,18 +238,16 @@ const focusNothing = (ext) => ext.tabs.forEach((x) => (x.active = false));
 test("listing tabs shows no secret from any tab, and tabs stay findable", async (t) => {
   const { call } = await start(t);
   const all = await call("browser_list_tabs");
-  assert.equal(all.count, 9);
+  assert.equal(all.count, 12);
   const by = (id) => all.items.find((x) => x.id === id);
-  assert.equal(by(OAUTH).url, "https://app.test/…");
-  assert.deepEqual(by(MAIL), { id: MAIL, url: "https://mail.test/…", windowId: 1, active: true, incognito: false, browser: "chrome" });
-  assert.equal(by(WORDS).url, "https://….preview.test/");
-  assert.equal(by(CUSTOM).url, "…");
-  assert.equal(by(INTRANET).url, "http://…/");
+  assert.deepEqual(by(MAIL), { id: MAIL, page: "web", windowId: 1, active: true, incognito: false, browser: "chrome" });
+  assert.equal(by(CUSTOM).page, "other");
+  for (const id of [OAUTH, WORDS, INTRANET, DOMAIN, OFFICE, PORT]) assert.equal(by(id).page, "web");
   // The filter still matches the whole address and title.
   assert.deepEqual((await call("browser_list_tabs", { query: "/activate/" })).items.map((x) => x.id), [DEVICE]);
   assert.deepEqual((await call("browser_list_tabs", { query: "/cb?" })).items.map((x) => x.id), [OAUTH]);
   assert.deepEqual((await call("browser_list_tabs", { query: "recovery words" })).items.map((x) => x.id), [WORDS]);
-
+  assert.deepEqual((await call("browser_list_tabs", { query: "plantedcode.office" })).items.map((x) => x.id), [OFFICE]);
 });
 
 test("a listing leaves out a held sign-in tab's secrets too", async (t) => {
@@ -250,7 +256,7 @@ test("a listing leaves out a held sign-in tab's secrets too", async (t) => {
   await call("browser_switch_tab", { tabId: HELD });
   const held = (await call("browser_list_tabs")).items.find((x) => x.id === HELD);
   assert.equal(held.leasedBy.byCurrentSession, true);
-  assert.equal(held.url, "https://login.test/…");
+  assert.equal(held.page, "web");
 });
 
 test("open, switch and foreground name the user's previous tab by id only", async (t) => {
@@ -266,10 +272,14 @@ test("open, switch and foreground name the user's previous tab by id only", asyn
 
   const fronted = await call("browser_activate_tab", { tabId: WORK, level: "foreground" });
   assert.deepEqual(fronted.previousActiveTab, { id: MAIL });
-  // Enough to put the user's tab back.
+  // Enough to put the user's tab back, whatever its address holds.
   await call("browser_switch_tab", { tabId: fronted.previousActiveTab.id });
   await call("browser_activate_tab", { tabId: MAIL, level: "foreground" });
   assert.equal(ext.tabs.find((x) => x.active).id, MAIL);
+  for (const tabId of [DOMAIN, PORT]) {
+    await call("browser_switch_tab", { tabId });
+    await call("browser_activate_tab", { tabId, level: "foreground" });
+  }
 
   // Nothing focused, and a failed lookup, stay distinguishable.
   focusNothing(ext);
@@ -282,7 +292,7 @@ test("open, switch and foreground name the user's previous tab by id only", asyn
 
 test("a refused action does not describe the tab it was refused on", async (t) => {
   const { call } = await start(t);
-  for (const tabId of [MAIL, OAUTH, RESET, DEVICE, HELD, WORDS, CUSTOM, INTRANET]) {
+  for (const tabId of [MAIL, OAUTH, RESET, DEVICE, HELD, WORDS, CUSTOM, INTRANET, DOMAIN, OFFICE, PORT]) {
     const r = await call("browser_snapshot", { tabId });
     assert.equal(r.isError, true);
     assert.equal(r.error, "lease_required");
@@ -298,7 +308,7 @@ test("a sign-in pop-up is announced and usable without its address", async (t) =
   ext.popupOnClick = true;
   const r = await call("browser_click_xy", { x: 5, y: 5, tabId: WORK, delay: 0 });
   const popup = r.environment.events.find((e) => e.kind === "popup");
-  assert.deepEqual(popup, { kind: "popup", tabId: POPUP, url: "https://idp.test/…", restoredFocus: true, leased: true });
+  assert.deepEqual(popup, { kind: "popup", tabId: POPUP, restoredFocus: true, leased: true });
   // Auto-leased: it can be read by asking for it.
   const snap = await call("browser_snapshot", { tabId: POPUP });
   assert.equal(snap.isError, false);
@@ -337,12 +347,10 @@ test("overlapping calls keep their own tab, environment and snapshot", async (t)
   const w = await work;
   assert.match(w.snapshot.tree, /page 1/);
   assert.equal(w.environment, undefined);
-  assert.equal(w.surface.target, "work.test");
   const h = await held;
   assert.match(h.snapshot.tree, /held-page-secret/);
   assert.equal(h.environment.tabId, HELD);
   assert.equal(h.environment.events[0].kind, "popup");
-  assert.equal(h.surface.target, "login.test");
 });
 
 test("a call with no tabId stays on the tab it started with", async (t) => {

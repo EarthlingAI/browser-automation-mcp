@@ -9,13 +9,11 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { BridgeTabMeta, SettleOptions, TabEnvState, TabId } from "../protocol";
+import { SettleOptions, TabEnvState, TabId } from "../protocol";
 
 export class ToolCall {
   /** Environment reported by this call's own round trips, per tab. */
   readonly env = new Map<TabId, TabEnvState>();
-  /** Identity of the tab this call acted on, for the result's `surface`. */
-  acted?: BridgeTabMeta;
   /** Settle policy for the call's first settle-capable command. */
   settle?: SettleOptions;
 

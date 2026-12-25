@@ -40,9 +40,6 @@ function setup(responses = [], { refs = {}, viewport } = {}) {
         throw new Error(`unexpected daemon.exec call: ${command.kind}`);
       return queue.shift();
     },
-    // Acted-tab identity for the surface member's target/title (registry.ts
-    // buildSurface) — a real DaemonClient stamps this from the exec response.
-    takeTab: () => ({ url: "https://widgets.test/board", title: "Widgets Board" }),
   };
   const callbacks = new Map();
   const server = {
@@ -84,7 +81,7 @@ test("browser_click_xy forwards a click_xy ExtCommand with coordinates + options
   // click_xy carries no ref → no resolve_ref probe was inserted.
 });
 
-test("browser_click_xy's result envelope leads with the surface member (action:click, tab-derived target/title)", async () => {
+test("browser_click_xy's result envelope leads with the surface member (action:click)", async () => {
   const { callbacks } = setup([{ clicked: { x: 100, y: 200 }, trusted: true }]);
   const click_xy = callbacks.get("browser_click_xy");
   const res = await click_xy({
@@ -101,7 +98,6 @@ test("browser_click_xy's result envelope leads with the surface member (action:c
     kind: "automation",
     app: "Chrome",
     action: "click",
-    target: "widgets.test",
   });
 });
 

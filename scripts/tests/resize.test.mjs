@@ -23,11 +23,6 @@ function setup(responses = []) {
         throw new Error(`unexpected daemon.exec call: ${command.kind}`);
       return queue.shift();
     },
-    // Acted-tab identity for the surface member's target/title — browser_resize
-    // is one of the "tab" action tools that DOES exec on the leased tab (unlike
-    // list/open/close/switch/release, which are lease-free control-plane calls
-    // and never carry target/title).
-    takeTab: () => ({ url: "https://responsive.test/preview", title: "Responsive Preview" }),
   };
   const callbacks = new Map();
   const server = {
@@ -51,16 +46,13 @@ test("resize forwards a resize ExtCommand to the explicit tabId", async () => {
   assert.deepEqual(calls[0].command, { kind: "resize", width: 390, height: 844 });
   // resize is not a settleable kind — no settle policy is injected.
   assert.equal(calls[0].command.settle, undefined);
-  // browser_resize's static action is "tab" — surface leads and (unlike the
-  // lease-free tab-list/open/close/switch/release tools) carries the acted
-  // tab's host/title, since resize does exec on the leased tab.
+  // browser_resize's static action is "tab" — the surface member leads.
   const decoded = JSON.parse(res.content[0].text);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
     app: "Chrome",
     action: "tab",
-    target: "responsive.test",
   });
 });
 

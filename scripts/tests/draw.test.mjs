@@ -32,8 +32,6 @@ function setup(responses = [], { viewport } = {}) {
         throw new Error(`unexpected daemon.exec call: ${command.kind}`);
       return queue.shift();
     },
-    // Acted-tab identity for the surface member's target/title.
-    takeTab: () => ({ url: "https://canvas.test/pad", title: "Signature Pad" }),
   };
   const callbacks = new Map();
   const server = {
@@ -69,15 +67,13 @@ test("browser_draw forwards a single draw ExtCommand carrying all points + butto
   assert.equal(c.kind, "draw");
   assert.deepEqual(c.points, points);
   assert.equal(c.button, "left");
-  // browser_draw's static action is "other" — the surface member still leads
-  // and stamps the acted tab's host/title.
+  // browser_draw's static action is "other" — the surface member still leads.
   const decoded = parse(res);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
     app: "Chrome",
     action: "other",
-    target: "canvas.test",
   });
 });
 
