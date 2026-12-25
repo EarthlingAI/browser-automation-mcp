@@ -100,7 +100,6 @@ test("fill_form issues type/select_option/click ExtCommands in order", async () 
     app: "Chrome",
     action: "type",
     target: "forms.test",
-    title: "Sign Up",
   });
 });
 

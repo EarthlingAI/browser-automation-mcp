@@ -10,7 +10,10 @@ import {
   resolveRef,
   refNeedsVerification,
   nearbyRefsError,
+  targetTab,
+  NO_TAB_MESSAGE,
 } from "../registry";
+import { currentCall } from "../call";
 import { coerceToArray, coerceLiteralNumber, coerceBoolean } from "./coerce";
 
 const UPLOAD_MAX_FILES = 10;
@@ -176,10 +179,10 @@ export function registerInteractTools(
         // its snapshot tab's viewport space, so clicking those coords on a
         // different tab would land at a stale point (execOnLeasedTab's own guard
         // never sees these coords — click_xy carries no ref).
-        const target = tabId ?? ctx.session.lastLeasedTab;
+        const target = targetTab(ctx, tabId);
+        if (!target) throw new Error(NO_TAB_MESSAGE);
         if (
           ctx.session.lastSnapshotTabId !== undefined &&
-          target !== undefined &&
           ctx.session.lastSnapshotTabId !== target
         ) {
           throw new Error(
@@ -197,7 +200,7 @@ export function registerInteractTools(
         // rect for coordinates (it's offset-accumulated to top-viewport space);
         // resolve_ref returns a frame-LOCAL rect, which would be wrong for a
         // same-origin-iframe element, so its rect is deliberately not used.
-        if (target !== undefined && refNeedsVerification(ctx.session, ref)) {
+        if (refNeedsVerification(ctx.session, ref)) {
           const live = await ctx.daemon.exec(target, {
             kind: "resolve_ref",
             ref,
@@ -362,7 +365,8 @@ export function registerInteractTools(
       // Batch fill: clear the wrapper's pending settle so no field stalls
       // waiting for a DOM delta (a plain value-set fires none). The single
       // auto-snapshot after the batch covers the final repaint.
-      ctx.pendingSettle = undefined;
+      const call = currentCall();
+      if (call) call.settle = undefined;
       const results: Array<{ ref: string; kind: string; result: unknown }> = [];
       for (const f of fields) {
         const kind = f.kind ?? "type";
@@ -532,10 +536,10 @@ export function registerInteractTools(
       // last snapshot: the target can't be validated against this tab's
       // registry, and execOnLeasedTab's source-ref cross-tab guard owns the
       // canonical error in that case.
-      const target = tabId ?? ctx.session.lastLeasedTab;
+      const target = targetTab(ctx, tabId);
+      if (!target) throw new Error(NO_TAB_MESSAGE);
       const crossTab =
         ctx.session.lastSnapshotTabId !== undefined &&
-        target !== undefined &&
         ctx.session.lastSnapshotTabId !== target;
       if (!crossTab) resolveRef(ctx.session, targetRef);
       return execOnLeasedTab(ctx, tabId, {

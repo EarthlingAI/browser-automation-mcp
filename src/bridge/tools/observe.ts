@@ -5,6 +5,7 @@ import {
   ToolContext,
   execOnLeasedTab,
   updateSnapshotParams,
+  targetTab,
 } from "../registry";
 import { coerceToArray, coerceBoolean } from "./coerce";
 import { runUnifiedCapture } from "./capture";
@@ -30,7 +31,7 @@ export function registerObserveTools(
       "controls, content, tables — plus same-origin iframes and open shadow DOM), losslessly compacted: nothing " +
       "is ranked, scored, or silently dropped. Refs are stable and non-evicting — a ref keeps resolving while its " +
       "element stays in the DOM even if a later snapshot omitted it; acting on a genuinely-removed ref returns an " +
-      "error naming nearby refs. `screenshot` is tri-state: \"off\" (default, tree only), \"annotated\" (tree + a " +
+      "error listing nearby refs. `screenshot` is tri-state: \"off\" (default, tree only), \"annotated\" (tree + a " +
       "native image block with each ref's number badged on the live page — vision-ready for planning the next " +
       "action), or \"raw\" (tree + clean pixels, no badges — for saving an artifact or showing the page as the " +
       "user sees it). Once \"annotated\" or \"raw\" is set, every subsequent action-tool auto-snapshot carries the " +
@@ -145,7 +146,7 @@ export function registerObserveTools(
       save_tree_to_path,
       includeCrossOriginFrames,
     }) => {
-      const target = tabId ?? ctx.session.lastLeasedTab;
+      const target = targetTab(ctx, tabId);
       if (!target)
         throw new Error(
           "no leased tab; call browser_switch_tab or browser_open_tab first",

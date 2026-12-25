@@ -83,7 +83,6 @@ test("drop reads files off disk and forwards a drop ExtCommand", async () => {
       app: "Chrome",
       action: "click",
       target: "uploads.test",
-      title: "Dropzone",
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

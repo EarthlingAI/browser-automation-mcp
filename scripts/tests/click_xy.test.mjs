@@ -102,7 +102,6 @@ test("browser_click_xy's result envelope leads with the surface member (action:c
     app: "Chrome",
     action: "click",
     target: "widgets.test",
-    title: "Widgets Board",
   });
 });
 

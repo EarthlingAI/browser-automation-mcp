@@ -36,6 +36,9 @@ const DEVICE = 5; // device sign-in: a letters-only code
 const HELD = 6; // a sign-in page this agent also holds
 const POPUP = 7; // sign-in window opened by WORK
 const CREATED = 8;
+const WORDS = 9; // recovery words in the title, a capability in the subdomain
+const CUSTOM = 10; // an app-specific scheme
+const INTRANET = 11; // a one-word host
 
 const SECRETS = [
   "482913",
@@ -50,6 +53,12 @@ const SECRETS = [
   "popupfragment",
   "605172",
   "held-page-secret",
+  "maple river lantern",
+  "k7q",
+  "quietharbour",
+  "customschemetoken",
+  "onewordhost",
+  "focuslookuptext",
 ];
 
 const tab = (id, url, title, extra = {}) => ({ id, url, title, windowId: 1, active: false, incognito: false, ...extra });
@@ -60,6 +69,9 @@ const initialTabs = () => [
   tab(RESET, "https://user:basicpass@accounts.test/reset/resetpathtoken", "accounts.test/reset/resetpathtoken"),
   tab(DEVICE, "https://device.test/activate/WDJB-MJHT", "Enter WDJB-MJHT to continue"),
   tab(HELD, "https://login.test/step?otp=605172", "Your code is G-605172"),
+  tab(WORDS, "https://quietharbour.preview.test/", "Recovery words: maple river lantern, pin k7q"),
+  tab(CUSTOM, "web+auth:customschemetoken", "about:customschemetoken"),
+  tab(INTRANET, "http://onewordhost/", ""),
 ];
 const popupTab = () => tab(POPUP, "https://idp.test/authorize?request=popup-Rq19#popupfragment", "", { active: true });
 
@@ -76,7 +88,7 @@ const page = (name) => ({
 function fakeExtension(port) {
   const tabs = initialTabs();
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`, { origin: BROWSER_EXTENSION_ORIGIN });
-  const state = { ws, tabs, requests: [], popupOnClick: false, focusedLookupFails: false };
+  const state = { ws, tabs, requests: [], popupOnClick: false, focusedLookupFails: false, delayMs: {} };
   const focused = () => {
     const t = tabs.find((x) => x.active);
     return t ? { id: t.id, title: t.title, url: t.url } : null;
@@ -90,7 +102,7 @@ function fakeExtension(port) {
         return tabs.filter((t) => t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q));
       }
       case "get_focused_tab":
-        if (state.focusedLookupFails) throw new Error("extension not ready");
+        if (state.focusedLookupFails) throw new Error("cannot read focuslookuptext");
         return focused();
       case "tabs_create": {
         const previousActiveTab = focused();
@@ -121,11 +133,15 @@ function fakeExtension(port) {
       ws.send(JSON.stringify({ type: "tab_created", tab: p }));
       ws.send(JSON.stringify({ type: "popup_opened", openerTabId: req.tabId, tab: p }));
     }
+    let reply;
     try {
-      ws.send(JSON.stringify({ id: req.id, ok: true, result: answer(req), ...(env ? { env } : {}) }));
+      reply = { id: req.id, ok: true, result: answer(req), ...(env ? { env } : {}) };
     } catch (e) {
-      ws.send(JSON.stringify({ id: req.id, ok: false, error: e.message }));
+      reply = { id: req.id, ok: false, error: e.message };
     }
+    const deliver = () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(reply));
+    if (state.delayMs[req.command.kind]) setTimeout(deliver, state.delayMs[req.command.kind]);
+    else deliver();
   });
   state.opened = new Promise((resolve, reject) => {
     ws.once("error", reject);
@@ -214,16 +230,18 @@ const focusNothing = (ext) => ext.tabs.forEach((x) => (x.active = false));
 test("listing tabs shows no secret from any tab, and tabs stay findable", async (t) => {
   const { call } = await start(t);
   const all = await call("browser_list_tabs");
-  assert.equal(all.count, 6);
+  assert.equal(all.count, 9);
   const by = (id) => all.items.find((x) => x.id === id);
   assert.equal(by(OAUTH).url, "https://app.test/…");
-  assert.match(by(OAUTH).title, /^Signing you in, use/);
-  assert.match(by(MAIL).title, /is your Acme code - Mail$/);
-  assert.equal(by(WORK).title, "Work board");
-  assert.equal(by(MAIL).active, true);
+  assert.deepEqual(by(MAIL), { id: MAIL, url: "https://mail.test/…", windowId: 1, active: true, incognito: false, browser: "chrome" });
+  assert.equal(by(WORDS).url, "https://….preview.test/");
+  assert.equal(by(CUSTOM).url, "…");
+  assert.equal(by(INTRANET).url, "http://…/");
   // The filter still matches the whole address and title.
   assert.deepEqual((await call("browser_list_tabs", { query: "/activate/" })).items.map((x) => x.id), [DEVICE]);
   assert.deepEqual((await call("browser_list_tabs", { query: "/cb?" })).items.map((x) => x.id), [OAUTH]);
+  assert.deepEqual((await call("browser_list_tabs", { query: "recovery words" })).items.map((x) => x.id), [WORDS]);
+
 });
 
 test("a listing leaves out a held sign-in tab's secrets too", async (t) => {
@@ -259,17 +277,17 @@ test("open, switch and foreground name the user's previous tab by id only", asyn
   ext.focusedLookupFails = true;
   const failed = await call("browser_switch_tab", { tabId: WORK });
   assert.equal(failed.previousActiveTab, null);
-  assert.equal(failed.previousActiveTabError, "extension not ready");
+  assert.equal(failed.previousActiveTabError, "the tab in front could not be read");
 });
 
 test("a refused action does not describe the tab it was refused on", async (t) => {
   const { call } = await start(t);
-  for (const tabId of [MAIL, OAUTH, RESET, DEVICE, HELD]) {
+  for (const tabId of [MAIL, OAUTH, RESET, DEVICE, HELD, WORDS, CUSTOM, INTRANET]) {
     const r = await call("browser_snapshot", { tabId });
     assert.equal(r.isError, true);
     assert.equal(r.error, "lease_required");
     assert.match(r.hint, /browser_switch_tab/);
-    assert.equal(r.surface.title, undefined);
+    assert.deepEqual(r.surface, { kind: "automation", app: "Chrome", action: "snapshot" });
   }
 });
 
@@ -299,4 +317,77 @@ test("an action's automatic snapshot is of the tab acted on, not one looked at e
   assert.match(r.snapshot.tree, /page 1/);
   const captured = ext.requests.slice(seen).filter((q) => q.command.kind === "snapshot_capture").map((q) => q.tabId);
   assert.deepEqual(captured, [WORK]);
+});
+
+test("overlapping calls keep their own tab, environment and snapshot", async (t) => {
+  const { call, ext } = await start(t);
+  focusNothing(ext);
+  const own = ["held-page-secret"];
+  await call("browser_switch_tab", { tabId: HELD });
+  await call("browser_switch_tab", { tabId: WORK });
+
+  // The WORK action waits for its snapshot while a HELD action, which opens a
+  // sign-in window, starts after it and finishes after it.
+  const work = call("browser_press_key", { key: "Tab", delay: 0.6 });
+  await waitFor(() => ext.requests.some((q) => q.command.kind === "press_key"), "the WORK action");
+  ext.popupOnClick = true;
+  const held = call("browser_click_xy", { x: 5, y: 5, tabId: HELD, delay: 1.5 }, own);
+  await waitFor(() => ext.requests.some((q) => q.command.kind === "click_xy"), "the HELD action");
+
+  const w = await work;
+  assert.match(w.snapshot.tree, /page 1/);
+  assert.equal(w.environment, undefined);
+  assert.equal(w.surface.target, "work.test");
+  const h = await held;
+  assert.match(h.snapshot.tree, /held-page-secret/);
+  assert.equal(h.environment.tabId, HELD);
+  assert.equal(h.environment.events[0].kind, "popup");
+  assert.equal(h.surface.target, "login.test");
+});
+
+test("a call with no tabId stays on the tab it started with", async (t) => {
+  const { call, ext } = await start(t);
+  focusNothing(ext);
+  await call("browser_switch_tab", { tabId: WORK });
+  await call("browser_snapshot");
+  ext.delayMs.type = 300;
+  const fill = call("browser_fill_form", { fields: [{ ref: "1", value: "a" }, { ref: "1", value: "b" }], delay: 0.3 });
+  await waitFor(() => ext.requests.some((q) => q.command.kind === "type"), "the first field");
+  await call("browser_switch_tab", { tabId: HELD });
+  const seen = ext.requests.length;
+  const r = await fill;
+  assert.equal(r.filled, 2);
+  assert.deepEqual(ext.requests.slice(seen).filter((q) => q.command.kind === "snapshot_capture").map((q) => q.tabId), [WORK]);
+  assert.deepEqual(ext.requests.filter((q) => q.command.kind === "type").map((q) => q.tabId), [WORK, WORK]);
+});
+
+test("errors about old refs carry no text from the page they came from", async (t) => {
+  const { call, ext } = await start(t);
+  focusNothing(ext);
+  await call("browser_switch_tab", { tabId: WORK });
+  await call("browser_switch_tab", { tabId: HELD });
+  await call("browser_snapshot", {}, ["held-page-secret", "605172"]);
+  const tools = [
+    ["browser_drag", { ref: "1", targetRef: "77" }],
+    ["browser_drag", { ref: "77", targetRef: "1" }],
+    ["browser_click", { ref: "77" }],
+    ["browser_click", { ref: "77", trusted: true }],
+    ["browser_type", { ref: "77", text: "x" }],
+    ["browser_hover", { ref: "77" }],
+    ["browser_select_option", { ref: "77", value: "x" }],
+    ["browser_fill_form", { fields: [{ ref: "77", value: "x" }] }],
+    ["browser_snapshot", { scope: "77" }],
+  ];
+  const tryAll = async (extra) => {
+    for (const [name, args] of tools) {
+      const r = await call(name, { ...args, ...extra, delay: 0 });
+      assert.equal(r.isError, true, name);
+    }
+  };
+  // Held but not this call's tab; then released, by default and by id.
+  await tryAll({ tabId: WORK });
+  await call("browser_release_tab");
+  await tryAll({});
+  await tryAll({ tabId: HELD });
+  assert.match((await call("browser_drag", { ref: "1", targetRef: "77" })).error, /^no leased tab/);
 });

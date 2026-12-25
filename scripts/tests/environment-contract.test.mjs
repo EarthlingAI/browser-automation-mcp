@@ -55,7 +55,7 @@ function setup({ responses = [], env, standing, tab } = {}) {
       if (next instanceof Error) throw next;
       return next;
     },
-    // Acted-tab identity for the surface member's target/title — `tab` is
+    // Acted-tab identity for the surface member's target — `tab` is
     // undefined by default, matching a non-exec (control-plane) call or a
     // call the daemon didn't stamp; individual tests opt in.
     takeTab: () => tab,
@@ -330,14 +330,14 @@ test("no standing state → snapshot outline has no NOTE lead", async () => {
 
 // ─── 4. surface member — a representative sample of static actions ────
 //
-// registry.ts's `buildSurface` derives `target`/`title` from the daemon's
+// registry.ts's `buildSurface` derives `target` from the daemon's
 // acted-tab stamp (`takeTab()`), consumed once per tool call. These tools all
 // exec on the leased tab, so — unlike browser_fetch/browser_cookies
 // (net-contract.test.mjs) — a real DaemonClient WOULD stamp a tab for them.
 
 const ACTED_TAB = { url: "https://app.test/dashboard?tab=2", title: "Dashboard" };
 
-test("browser_navigate's result envelope carries surface action:navigate with the acted tab's host/title", async () => {
+test("browser_navigate's result envelope carries surface action:navigate with the acted tab's host", async () => {
   const { callbacks } = setup({ responses: [{ navigated: true }], tab: ACTED_TAB });
   const navigate = callbacks.get("browser_navigate");
   const res = await navigate({ url: "https://app.test/dashboard", tabId: 7, waitUntil: "domcontentloaded", snapshot: false });
@@ -348,11 +348,10 @@ test("browser_navigate's result envelope carries surface action:navigate with th
     app: "Chrome",
     action: "navigate",
     target: "app.test",
-    title: "Dashboard",
   });
 });
 
-test("browser_scroll's result envelope carries surface action:scroll; target/title omitted when the daemon reports no tab", async () => {
+test("browser_scroll's result envelope carries surface action:scroll; target omitted when the daemon reports no tab", async () => {
   const { callbacks } = setup({ responses: [{ scrolled: true }] }); // no `tab` — the default
   const scroll = callbacks.get("browser_scroll");
   const res = await scroll({ tabId: 7, deltaY: 400, deltaX: 0, snapshot: false });
@@ -391,7 +390,6 @@ test("an error envelope from an exec'd tool still carries surface + the acted ta
     app: "Chrome",
     action: "navigate",
     target: "app.test",
-    title: "Dashboard",
   });
   assert.equal("screenshot" in decoded.surface, false, "an errored action wrote no file");
 });

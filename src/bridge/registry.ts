@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z, ZodRawShape } from "zod";
+import { currentCall, runToolCall, ToolCall } from "./call";
 import { DaemonClient, EnvReport } from "./client";
 import { BridgeSession, RefMeta, SnapshotParams } from "./session";
 import { BridgeTabMeta, ExtCommand, SettleOptions, TabId } from "../protocol";
@@ -12,12 +13,18 @@ import { runUnifiedCapture } from "./tools/capture";
 export interface ToolContext {
   daemon: DaemonClient;
   session: BridgeSession;
-  // Settle policy injected by the action-tool wrapper for the duration of one
-  // handler call. Reads + clears in execOnLeasedTab so a single handler that
-  // makes multiple daemon hops only applies settle to the first (avoids
-  // surprising 1.5s waits on every internal hop).
-  pendingSettle?: SettleOptions;
 }
+
+/**
+ * The tab a tool acts on. An omitted tabId means the session's current tab as
+ * it was when the call started, whatever overlapping calls do meanwhile.
+ */
+export function targetTab(ctx: ToolContext, tabId?: TabId): TabId | undefined {
+  const call = currentCall();
+  return tabId ?? (call ? call.tab : ctx.session.lastLeasedTab);
+}
+
+export const NO_TAB_MESSAGE = "no leased tab; call browser_switch_tab or browser_open_tab first";
 
 const AUTO_SNAPSHOT_FIELDS = {
   snapshot: z
@@ -147,7 +154,7 @@ export function registerTool<S extends ZodRawShape>(
       inputSchema: def.schema,
       annotations: def.annotations,
     },
-    async (args: any) => {
+    (args: any) => runToolCall(new ToolCall(ctx.session.lastLeasedTab), async () => {
       try {
         const result = await def.handler(args, ctx);
         // CaptureResult shape `{ payload, image? }` — unified-capture tools
@@ -179,7 +186,7 @@ export function registerTool<S extends ZodRawShape>(
           ctx.daemon.takeTab(),
         );
       }
-    },
+    }),
   );
 }
 
@@ -213,7 +220,7 @@ export function registerActionTool<S extends ZodRawShape>(
       inputSchema: augmented,
       annotations: def.annotations,
     },
-    async (args: any) => {
+    (args: any) => runToolCall(new ToolCall(ctx.session.lastLeasedTab), async () => {
       const {
         snapshot: doSnap,
         delay,
@@ -222,11 +229,10 @@ export function registerActionTool<S extends ZodRawShape>(
         ...rest
       } = args;
       try {
-        ctx.pendingSettle = parseSettle(wait_for_settle, settle_timeout);
+        // Applied to the handler's first settle-capable command only
+        // (execOnLeasedTab clears it), so a multi-hop handler waits once.
+        currentCall()!.settle = parseSettle(wait_for_settle, settle_timeout);
         const result = await def.handler(rest, ctx);
-        // Defensive: a handler that never calls execOnLeasedTab leaves settle
-        // pending. Clear so the next call doesn't inherit stale state.
-        ctx.pendingSettle = undefined;
         // Action fired — mark refs stale. Refs aren't invalidated wholesale
         // (they're non-evicting); this just forces the next action's ref
         // through a liveness probe (refNeedsVerification) so a since-removed
@@ -269,7 +275,6 @@ export function registerActionTool<S extends ZodRawShape>(
           ctx.daemon.takeTab(),
         );
       } catch (err: any) {
-        ctx.pendingSettle = undefined;
         return toolError(
           err,
           ctx.daemon.takeEnv(),
@@ -277,19 +282,16 @@ export function registerActionTool<S extends ZodRawShape>(
           ctx.daemon.takeTab(),
         );
       }
-    },
+    }),
   );
 }
 
 export async function replaySnapshot(ctx: ToolContext): Promise<unknown> {
   const params = ctx.session.lastSnapshotParams;
-  // The tab the action just ran on (execOnLeasedTab records it), never the tab
-  // an earlier browser_snapshot looked at: that one is not this call's subject.
-  const tabId = ctx.session.lastLeasedTab;
-  if (!tabId)
-    return {
-      error: "no leased tab; call browser_switch_tab or browser_open_tab first",
-    };
+  // The tab the action just ran on (execOnLeasedTab records it), never one an
+  // earlier browser_snapshot or an overlapping call looked at.
+  const tabId = targetTab(ctx);
+  if (!tabId) return { error: NO_TAB_MESSAGE };
   try {
     // Replay every visual param the user opted into — including `screenshot`
     // (tri-state since Round 10: "off" | "annotated" | "raw"), so an agent
@@ -494,9 +496,9 @@ export function nearbyRefsError(
         .sort((a, b) => a.dist - b.dist)
         .slice(0, 20)
     : all.slice(0, 20).map((e) => ({ ref: e[0], meta: e[1], dist: 0 }));
-  const summary = nearby
-    .map((e) => `${e.ref} (${e.meta.role}${e.meta.name ? ` '${e.meta.name}'` : ""})`)
-    .join(", ");
+  // Ids only. The refs may be of a tab this session has since released or that
+  // this call was not about, and their names are that page's text.
+  const summary = nearby.map((e) => e.ref).join(", ");
   const lead = opts?.gone
     ? `ref ${ref} no longer exists — its element was removed from the page.`
     : `ref ${ref} not found.`;
@@ -550,8 +552,6 @@ interface AutomationSurface {
   action: SurfaceAction;
   /** Acted tab's URL host; omitted when unknown. */
   target?: string;
-  /** Acted tab's page title; omitted when unknown. */
-  title?: string;
   /** Absolute path of a screenshot this call wrote to disk; omitted otherwise. */
   screenshot?: string;
 }
@@ -590,7 +590,6 @@ function buildSurface(
   if (tab) {
     const host = hostOf(tab.url);
     if (host) surface.target = host;
-    if (tab.title) surface.title = tab.title;
   }
   if (screenshot) surface.screenshot = screenshot;
   return surface;
@@ -706,11 +705,10 @@ export async function execOnLeasedTab(
   tabId: TabId | undefined,
   command: ExtCommand,
 ): Promise<unknown> {
-  const target = tabId ?? ctx.session.lastLeasedTab;
-  if (!target)
-    throw new Error(
-      "no leased tab; call browser_switch_tab or browser_open_tab first",
-    );
+  const target = targetTab(ctx, tabId);
+  if (!target) throw new Error(NO_TAB_MESSAGE);
+  const call = currentCall();
+  if (call) call.tab = target;
   // Validate any ref this command carries before paying the action round-trip.
   // Throws an actionable error for an unknown ref (never minted / typo).
   const refField = (command as { ref?: string }).ref;
@@ -746,10 +744,10 @@ export async function execOnLeasedTab(
   // Inject the wrapper's settle policy into the first daemon hop, then clear
   // so an internal multi-hop handler doesn't double-pay the settle cost.
   let finalCommand = command;
-  if (ctx.pendingSettle && SETTLEABLE_KINDS.has(command.kind)) {
-    finalCommand = { ...command, settle: ctx.pendingSettle } as ExtCommand;
+  if (call?.settle && SETTLEABLE_KINDS.has(command.kind)) {
+    finalCommand = { ...command, settle: call.settle } as ExtCommand;
   }
-  ctx.pendingSettle = undefined;
+  if (call) call.settle = undefined;
   const result = await ctx.daemon.exec(target, finalCommand);
   ctx.session.lastLeasedTab = target;
   return result;

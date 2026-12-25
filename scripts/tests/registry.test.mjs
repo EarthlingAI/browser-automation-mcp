@@ -129,7 +129,9 @@ test("resolveRef throws fresh-state-miss with nearby refs listed", () => {
   // 11, 10, and 30 follow. The error must NOT use the stale-path message.
   assert.doesNotMatch(err.message, /stale/i, "fresh-miss should not say stale");
   assert.match(err.message, /Available refs nearby/);
-  assert.match(err.message, /12 \(button 'Delete'\)/);
+  assert.match(err.message, /nearby: 12, 11, 10, 30\./);
+  // The snapshot may be of a tab since released: its page text stays out.
+  assert.doesNotMatch(err.message, /Delete|Cancel|Save|Help/);
 });
 
 test("ref survives a snapshot that did not include it (non-evicting registry)", () => {
@@ -211,8 +213,8 @@ test("execOnLeasedTab errors (and fires NO action) when the liveness probe says 
   assert.match(err.message, /no longer exists|removed/i, "gone error explains the element vanished");
   assert.match(err.message, /nearby/i, "gone error still lists nearby refs for recovery");
   const nearbyList = err.message.split("Available refs nearby:")[1] ?? "";
-  assert.doesNotMatch(nearbyList, /\b5 \(/, "the gone ref must not be suggested as a nearby alternative to itself");
-  assert.match(nearbyList, /\b9 \(/, "a still-live carried-forward ref is offered for recovery");
+  assert.doesNotMatch(nearbyList, /\b5\b/, "the gone ref must not be suggested as a nearby alternative to itself");
+  assert.match(nearbyList, /\b9\b/, "a still-live carried-forward ref is offered for recovery");
   assert.equal(calls.length, 1, "only the probe ran — the action never fired");
   assert.equal(calls[0].command.kind, "resolve_ref");
 });

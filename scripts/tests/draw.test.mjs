@@ -78,7 +78,6 @@ test("browser_draw forwards a single draw ExtCommand carrying all points + butto
     app: "Chrome",
     action: "other",
     target: "canvas.test",
-    title: "Signature Pad",
   });
 });
 

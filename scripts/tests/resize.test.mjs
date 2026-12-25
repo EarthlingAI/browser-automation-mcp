@@ -61,7 +61,6 @@ test("resize forwards a resize ExtCommand to the explicit tabId", async () => {
     app: "Chrome",
     action: "tab",
     target: "responsive.test",
-    title: "Responsive Preview",
   });
 });
 

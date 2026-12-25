@@ -85,7 +85,6 @@ test("browser_evaluate returns a string as a string, not a char-indexed object",
     app: "Chrome",
     action: "other",
     target: "chatgpt.com",
-    title: "ChatGPT",
   });
   // The string must round-trip as a string under the `result` key.
   assert.equal(typeof decoded.result, "string");
@@ -110,6 +109,6 @@ test("browser_evaluate returns a string as a string, not a char-indexed object",
   // has a deterministic shape.
   assert.equal(
     envelope.content[0].text,
-    '{"surface":{"kind":"automation","app":"Chrome","action":"other","target":"chatgpt.com","title":"ChatGPT"},"result":"https://chatgpt.com/c/6a05538f-1234-5678-9abc-def012345678"}',
+    '{"surface":{"kind":"automation","app":"Chrome","action":"other","target":"chatgpt.com"},"result":"https://chatgpt.com/c/6a05538f-1234-5678-9abc-def012345678"}',
   );
 });

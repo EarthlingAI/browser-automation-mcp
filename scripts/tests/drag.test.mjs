@@ -83,7 +83,6 @@ test("drag forwards a single drag ExtCommand carrying ref/targetRef/mechanism", 
     app: "Chrome",
     action: "click",
     target: "lists.test",
-    title: "Sortable List",
   });
 });
 

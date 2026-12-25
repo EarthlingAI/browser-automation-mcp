@@ -14,6 +14,7 @@ import {
   TabId,
   TabEnvState,
 } from "../protocol";
+import { currentCall, ToolCall } from "./call";
 import { reduceEnv, reduceResult, reduceTabMeta } from "./other-tabs";
 import { mayTargetEngine, targetsEngine, wakeHostBrowser } from "./wake";
 
@@ -78,32 +79,12 @@ export class DaemonClient {
   // that race past `!this.connected` all await the same respawn rather than each spawning.
   private recoveryPromise: Promise<void> | null = null;
   /**
-   * Environment state accumulated off daemon responses (ok AND error) since
-   * the last `takeEnv()`, keyed PER TAB — a session can hold several leases,
-   * and an exec on tab B must not disturb (or masquerade as) tab A's state.
-   * A tool call spans SEVERAL daemon round-trips (act + auto-snapshot +
-   * resolve_ref probes …), so events from every hop merge here and ride out
-   * once on the tool's final envelope, tabId-stamped. Standing states
-   * (fileChooser / attachBlocked) overwrite per tab — the extension re-stamps
-   * them on every response, so the latest copy is always current.
+   * Where responses to requests sent outside a tool call are gathered. A tool
+   * call's own responses go to its ToolCall (call.ts): it spans several
+   * round trips (act, auto-snapshot, resolve_ref probes), whose events merge
+   * there and ride out once on its result.
    */
-  private pendingEnv = new Map<TabId, TabEnvState>();
-  /**
-   * Acted tab identity accumulated off `exec` responses since the last
-   * `takeTab()`, for the automation-run surface member (target host + title).
-   * A tool call spans several exec hops (act + auto-snapshot + resolve_ref
-   * probes) all on the same leased tab, so the latest stamp is the acted tab —
-   * last-write-wins names the single target the surface needs (unlike the
-   * per-tab event accumulation in `pendingEnv`).
-   *
-   * ASSUMPTION: at most one tool call is in flight per bridge at a time — the
-   * same one-call-in-flight invariant `pendingEnv`/`takeEnv()` already rely on.
-   * Genuinely concurrent tool calls (parallel tool_use) could interleave their
-   * exec hops here and cross-contaminate a surface's host/title; a redesign
-   * would key this per in-flight call, but the whole envelope-stamping layer
-   * shares that assumption, so this field does not break it further.
-   */
-  private pendingTab: BridgeTabMeta | undefined;
+  private readonly outsideCalls = new ToolCall();
   /**
    * The connected daemon's protocol version; `null` for a pre-version daemon
    * (answers subscribe without one). Such a daemon serves the user's Chrome
@@ -407,8 +388,8 @@ export class DaemonClient {
    * absence on a fresh exec env (or an env-less exec response) means the
    * condition cleared — for that tab only.
    */
-  private noteEnv(tabId: TabId, env: TabEnvState | undefined): void {
-    const prior = this.pendingEnv.get(tabId);
+  private noteEnv(call: ToolCall, tabId: TabId, env: TabEnvState | undefined): void {
+    const prior = call.env.get(tabId);
     const events = [...(prior?.events ?? []), ...(env?.events ?? [])];
     // userActed is sticky across the hops of one tool call: the action hop
     // reports it and the auto-snapshot hop that follows must not erase it.
@@ -425,10 +406,10 @@ export class DaemonClient {
       !userActed &&
       waitedForUserMs === undefined
     ) {
-      this.pendingEnv.delete(tabId);
+      call.env.delete(tabId);
       return;
     }
-    this.pendingEnv.set(tabId, {
+    call.env.set(tabId, {
       ...(userActed ? { userActed: true } : {}),
       ...(waitedForUserMs !== undefined ? { waitedForUserMs } : {}),
       ...(events.length ? { events } : {}),
@@ -438,33 +419,31 @@ export class DaemonClient {
   }
 
   /**
-   * Consume-once: everything accumulated since the last take, tabId-stamped,
-   * for the tool envelope. Single object when one tab reported (the common
+   * Consume-once: everything this tool call gathered since the last take,
+   * tabId-stamped, for the tool envelope. Single object when one tab reported (the common
    * case), array when several did.
    */
   takeEnv(): EnvReport | undefined {
-    if (this.pendingEnv.size === 0) return undefined;
-    const all = [...this.pendingEnv.entries()].map(([tabId, env]) => ({
+    const pending = (currentCall() ?? this.outsideCalls).env;
+    if (pending.size === 0) return undefined;
+    const all = [...pending.entries()].map(([tabId, env]) => ({
       tabId,
       ...env,
     }));
-    this.pendingEnv.clear();
+    pending.clear();
     return all.length === 1 ? all[0] : all;
   }
 
   /** Non-consuming look at one tab's accumulated env (e.g. snapshot NOTE lead). */
   peekEnv(tabId: TabId): TabEnvState | undefined {
-    return this.pendingEnv.get(tabId);
+    return (currentCall() ?? this.outsideCalls).env.get(tabId);
   }
 
-  /**
-   * Consume-once acted-tab identity for the surface member. Cleared on every
-   * take so a following tool call that does no exec (e.g. browser_list_tabs)
-   * doesn't inherit the prior call's tab.
-   */
+  /** Consume-once identity of the tab this tool call acted on, for the surface member. */
   takeTab(): BridgeTabMeta | undefined {
-    const tab = this.pendingTab;
-    this.pendingTab = undefined;
+    const call = currentCall() ?? this.outsideCalls;
+    const tab = call.acted;
+    call.acted = undefined;
     return tab;
   }
 
@@ -474,6 +453,8 @@ export class DaemonClient {
     const id = randomBytes(8).toString("hex");
     const full = { id, ...req } as BridgeRequest;
     const closed = this.socketClosed;
+    // Taken now: the response arrives on the socket, outside this call.
+    const call = currentCall() ?? this.outsideCalls;
     return new Promise((resolve, reject) => {
       if (this.drainWait) {
         // The daemon is draining: nothing more goes out on this socket.
@@ -485,14 +466,12 @@ export class DaemonClient {
       this.pending.set(id, (msg) => {
         // Env riding on the daemon response (exec only). Both paths — an
         // errored action still surfaces what happened in the environment.
-        if (req.type === "exec") this.noteEnv(req.tabId, reduceEnv(msg.env));
-        // Acted-tab identity for the surface member (exec only; ok AND error).
+        if (req.type === "exec") this.noteEnv(call, req.tabId, reduceEnv(msg.env));
+        // Acted-tab identity for the surface member (exec only). Never on an
+        // error: a refused call's tab is not this session's to describe.
         // Later hops on the same tool call overwrite — the last exec is the
         // acted tab (its auto-snapshot / probes run on the same tab).
-        if (req.type === "exec" && msg.tab) {
-          const refused = !msg.ok && (msg.error === "lease_required" || msg.kind === "not_agent_page");
-          this.pendingTab = reduceTabMeta(msg.tab, refused);
-        }
+        if (req.type === "exec") call.acted = msg.ok ? reduceTabMeta(msg.tab) : undefined;
         if (msg.ok) resolve(reduceResult(req, msg.result));
         else {
           const err: any = new Error(msg.error);

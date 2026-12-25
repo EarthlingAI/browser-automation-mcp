@@ -179,7 +179,7 @@ test("toolResult: a count-wrapped list result still leads with the surface membe
   assert.equal(decoded.count, 2);
 });
 
-test("toolResult: target is the acted tab's URL host and title passes through verbatim", () => {
+test("toolResult: target is the acted tab's URL host; its page title is never shown", () => {
   const env = toolResult(
     {},
     undefined,
@@ -190,17 +190,17 @@ test("toolResult: target is the acted tab's URL host and title passes through ve
   );
   const decoded = parseText(env);
   assert.equal(decoded.surface.target, "example.test:8443");
-  assert.equal(decoded.surface.title, "Dashboard — Example");
+  assert.equal("title" in decoded.surface, false, "a page title never rides on a result");
 });
 
-test("toolResult: target/title are OMITTED (never null) when no tab is supplied", () => {
+test("toolResult: target is OMITTED (never null) when no tab is supplied", () => {
   const env = toolResult({}, undefined, undefined, undefined, "click");
   const decoded = parseText(env);
   assert.equal("target" in decoded.surface, false);
   assert.equal("title" in decoded.surface, false);
 });
 
-test("toolResult: title is omitted (not an empty string) when the tab has no title", () => {
+test("toolResult: a tab with no title still gives its target", () => {
   const env = toolResult(
     {},
     undefined,
@@ -225,7 +225,6 @@ test("toolResult: target is omitted when the acted tab's url does not parse", ()
   );
   const decoded = parseText(env);
   assert.equal("target" in decoded.surface, false, "unparsable url must not throw or leak a bogus host");
-  assert.equal(decoded.surface.title, "Whatever", "title is independent of url parseability");
 });
 
 test("toolResult: screenshot appears only when the payload actually wrote a file (savedTo present)", () => {
@@ -260,7 +259,6 @@ test("toolError: surface member leads the error envelope too, alongside structur
     app: "Chrome",
     action: "click",
     target: "example.test",
-    title: "App",
   });
 });
 
