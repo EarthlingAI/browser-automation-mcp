@@ -49,11 +49,11 @@ All tools are prefixed `browser_*`. Action tools (any tool that mutates the page
 
 #### `browser_list_tabs` (read-only)
 
-List open tabs in every browser this session can reach (or one, with `browser`). Returns `id`, `url`, `title`, `leasedBy`, `incognito`, `browser`. In the engine browser only the pages this agent may use are listed. Lease-free.
+List open tabs in every browser this session can reach (or one, with `browser`). Returns `id`, `url`, `title`, `leasedBy`, `incognito`, `browser`. In the engine browser only the pages this agent may use are listed. Lease-free. `url` is the site only and `title` has code-like words cut — see [Other tabs' details](#other-tabs-details).
 
 | Parameter | Type   | Default  | Description                                       |
 | --------- | ------ | -------- | ------------------------------------------------- |
-| `query`   | string | —        | Substring filter on title/URL (case-insensitive). |
+| `query`   | string | —        | Substring filter on the full title/URL, including parts the result cuts (case-insensitive). |
 | `browser` | enum   | —        | Narrow to `"chrome"` (the user's Chrome) or `"engine"` (a browser run by the host application). Omit for every reachable browser. See [Two browsers](#two-browsers). |
 
 #### `browser_open_tab`
@@ -600,6 +600,7 @@ browser-automation-mcp/
 │   │   ├── client.ts         # Daemon client over loopback TCP (one recover-and-resend on a lost connection, only for requests harmless to repeat)
 │   │   ├── registry.ts       # Tool registration + per-session ref registry + settle plumbing + envelope helpers + per-tab environment stamping + automation-run surface member
 │   │   ├── session.ts        # Per-bridge session state (lastSnapshotRefs, lastLeasedTab, isStale)
+│   │   ├── other-tabs.ts     # What a result may say about a tab the call was not about (site, cut title, id)
 │   │   ├── wake.ts           # Host browser wake on demand: which calls need it, the wake POST, the one start limit
 │   │   └── tools/
 │   │       ├── tabs.ts            # 8 tab tools (5 tab/lease + browser_activate_tab + browser_resize + browser_handle_dialog)
@@ -659,6 +660,8 @@ browser-automation-mcp/
         ├── ref.test.mjs              # Ref-grammar chokepoint (parseRef/formatRef round-trip, compareRefs (frameId,localId) tuple order, NaN-safety)
         ├── registry.test.mjs          # populateRefs + resolveRef (no-snapshot / fresh-miss / non-evicting / liveness-probe paths)
         ├── replay.test.mjs            # replaySnapshot — visual params replayed; save_to_path/save_tree_to_path/scope never replayed
+        ├── other-tab-secrets.test.mjs # End to end (real bridge + daemon, fake extension): no tool result shows another tab's secrets
+        ├── other-tabs.test.mjs        # The address, title, result and event cuts behind it
         ├── resize.test.mjs            # browser_resize bridge wiring (forwards resize ExtCommand, leased-tab fallback)
         ├── serialize.test.mjs         # serializeTree compact-outline grammar (flags, value, values-collapse, escaping, nesting)
         ├── diff.test.mjs              # serializeDiff — added/removed/changed classification + Δ-header grammar + numeric-ref sort
@@ -749,13 +752,25 @@ B: browser_switch_tab tabId=42 force=true reason="urgent task"
 
 `browser_list_tabs` annotates each tab's `leasedBy` with `byCurrentSession: boolean` so the agent doesn't have to parse the `agentLabel` string.
 
-`browser_switch_tab` and `browser_open_tab` both return `previousActiveTab: { id, title, url } | null` — the user's foreground tab at the moment of the call. Purely informational (we never activate the new tab).
+`browser_switch_tab` and `browser_open_tab` both return `previousActiveTab: { id } | null` — the user's foreground tab at the moment of the call. Purely informational (we never activate the new tab).
 
 `browser_open_tab` also returns `navigated: boolean` plus the actually-loaded URL/title — so the agent can detect when a `/c/<chat-id>` URL was caught by a SPA root and dropped to the index.
 
 **The lease owns the debugger session.** Claiming a tab eagerly attaches `chrome.debugger` (fail-soft — a blocked attach becomes a standing `attachBlocked` state rather than a failed claim) and holds it until release, so the debugger infobar appears once per lease instead of flickering per action, and page-driven dialogs are always answerable. Releasing detaches promptly. The ~180 s idle detach survives only as an orphan net for tabs left attached with no lease (e.g. after a daemon crash).
 
 **Popups auto-join the session.** When a page the agent is driving opens a new tab (`target="_blank"`, `window.open`) that arrives focused, the extension restores the user's previously-active tab (the one sanctioned *restorative* activation — the agent still never *acquires* focus), reports a `{kind:"popup"}` event on the opener's next response, and the daemon auto-claims the popup's lease for the same session — so the agent can immediately snapshot and drive it. A popup that opens into a **new window** can't be un-raised (Chrome offers no restore for window creation); the event still reports it.
+
+#### Other tabs' details
+
+Addresses and titles carry sign-in codes and tokens, and a tool result stays in the agent's transcript. So a result never describes a tab the call was not about in full (`src/bridge/other-tabs.ts`):
+
+- `browser_list_tabs`, for every tab (held ones too): `url` is scheme and host, with `…` when anything was cut (`https://app.test/…`); `title` has words that could be a code, token or address replaced by `…`. `query` still matches the full address and title.
+- `previousActiveTab` is the id alone.
+- A popup event's `url` is the site only. The popup is leased to the session, so a snapshot of it shows the rest.
+- `surface.title` is cut the same way, and absent when the call was refused because the session does not hold the tab.
+- An action's auto-snapshot is of the tab acted on, never of one an earlier `browser_snapshot` looked at.
+
+The title rule recognises shapes, so it also cuts years and all-capital names, and it cannot recognise a secret spelled as ordinary words or in fewer than four characters. What the agent asks for directly is not cut: the page it opens, navigates or snapshots, `browser_evaluate`, `browser_fetch`, `browser_cookies`, network and console logs.
 
 ## Environment awareness
 
@@ -777,7 +792,7 @@ Every tool response can carry an `environment` field reporting what happened in 
 
 Two kinds of state, with different lifetimes:
 
-- **Events** (`events[]`) — things that *happened*: a dialog auto-answered (`kind:"dialog"` — type, message, the disposition used, and whether it was armed or the safe-default), a popup opened (`kind:"popup"` — new tab id, url, whether focus was restored and the lease claimed). Reported **once** on the next tool response for that tab, then drained.
+- **Events** (`events[]`) — things that *happened*: a dialog auto-answered (`kind:"dialog"` — type, message, the disposition used, and whether it was armed or the safe-default), a popup opened (`kind:"popup"` — new tab id, site, whether focus was restored and the lease claimed). Reported **once** on the next tool response for that tab, then drained.
 - **Standing states** — things that *are*: `fileChooser` (an intercepted file chooser is waiting — fulfil with targetless `browser_upload`), `attachBlocked` (the debugger can't attach — includes the error and any conflicting extension origins; `browser_evaluate` transparently falls back to a MAIN-world script). Re-stamped on **every** response until the condition clears.
 
 The field appears on success *and* error envelopes (a command can fail *because* of what env reports), is per-tab (multi-tab work returns an array of per-tab reports), and dies with the lease — a new lease never inherits a prior session's env state. Standing modal conditions (`fileChooser`, `attachBlocked`, a DOM/ARIA modal or open native dialog in the tree) also lead the next snapshot outline as `NOTE:` lines, so they're visible even if you skipped reading `environment`.

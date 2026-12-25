@@ -115,7 +115,6 @@ test("replaySnapshot forwards all visual params and pins save_to_path:false", as
     ],
   });
   updateSnapshotParams(ctx.session, {
-    tabId: 7,
     detail: "standard",
     limit: 500,
     viewportOnly: true,
@@ -170,7 +169,6 @@ test("replaySnapshot replays includeCrossOriginFrames onto the snapshot_capture 
     ],
   });
   updateSnapshotParams(ctx.session, {
-    tabId: 7,
     detail: "standard",
     limit: 500,
     viewportOnly: false,
@@ -196,7 +194,7 @@ test("replaySnapshot leaves includeCrossOriginFrames off when never opted in", a
       { tree: TREE_WITH_REFS, screenshot: undefined, cssViewport: { w: 1280, h: 720 } },
     ],
   });
-  updateSnapshotParams(ctx.session, { tabId: 3, ...STD_PARAMS });
+  updateSnapshotParams(ctx.session, { ...STD_PARAMS });
   session.lastLeasedTab = 3;
 
   await replaySnapshot(ctx);
@@ -217,7 +215,6 @@ test("replaySnapshot never persists save_to_path — even after a save'd snapsho
     ],
   });
   updateSnapshotParams(ctx.session, {
-    tabId: 1,
     detail: "standard",
     limit: 500,
     viewportOnly: true,
@@ -246,7 +243,6 @@ test("replaySnapshot never replays scope or save_tree_to_path (invariant #39)", 
   // leak it into the replay pipeline: replaySnapshot builds CaptureOpts from
   // the KNOWN SnapshotParams fields only.
   updateSnapshotParams(ctx.session, {
-    tabId: 7,
     ...STD_PARAMS,
     scope: "20",
     save_tree_to_path: true,
@@ -315,7 +311,6 @@ test("replaySnapshot error path preserves structured fields (kind/recovery/hint/
     session,
   };
   updateSnapshotParams(ctx.session, {
-    tabId: 99,
     detail: "standard",
     limit: 500,
     viewportOnly: true,
@@ -411,7 +406,7 @@ test("auto-snapshot: first call returns full (no prior), second call returns a d
       { tree: T2, screenshot: undefined, cssViewport: { w: 1280, h: 720 } },
     ],
   });
-  updateSnapshotParams(ctx.session, { tabId: 7, ...STD_PARAMS });
+  updateSnapshotParams(ctx.session, { ...STD_PARAMS });
   session.lastLeasedTab = 7;
 
   const first = await replaySnapshot(ctx);
@@ -435,7 +430,7 @@ test("auto-snapshot falls back to full when the prior tree is for a DIFFERENT ta
       s.lastPrunedTreeTabId = 99;
     },
   });
-  updateSnapshotParams(ctx.session, { tabId: 7, ...STD_PARAMS });
+  updateSnapshotParams(ctx.session, { ...STD_PARAMS });
   session.lastLeasedTab = 7;
 
   const out = await replaySnapshot(ctx);
@@ -465,7 +460,7 @@ test("auto-snapshot falls back to full when the diff would be larger than the fu
       s.lastPrunedTreeTabId = 7;
     },
   });
-  updateSnapshotParams(ctx.session, { tabId: 7, ...STD_PARAMS });
+  updateSnapshotParams(ctx.session, { ...STD_PARAMS });
   session.lastLeasedTab = 7;
 
   const out = await replaySnapshot(ctx);

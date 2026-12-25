@@ -3,7 +3,6 @@ import type { ScreenshotMode } from "./tools/capture";
 import type { PrunedNode } from "../snapshot/prune";
 
 export interface SnapshotParams {
-  tabId?: TabId;
   detail: "standard" | "full";
   limit: number;
   viewportOnly: boolean;

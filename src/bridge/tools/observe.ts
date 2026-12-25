@@ -155,7 +155,6 @@ export function registerObserveTools(
       // `save_to_path` (invariant #8) — scoping is a per-call drill-down and
       // saving a per-call opt-in, never session modes.
       updateSnapshotParams(ctx.session, {
-        tabId: target,
         detail,
         limit,
         viewportOnly,

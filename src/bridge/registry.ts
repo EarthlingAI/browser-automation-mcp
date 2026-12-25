@@ -283,7 +283,9 @@ export function registerActionTool<S extends ZodRawShape>(
 
 export async function replaySnapshot(ctx: ToolContext): Promise<unknown> {
   const params = ctx.session.lastSnapshotParams;
-  const tabId = params.tabId ?? ctx.session.lastLeasedTab;
+  // The tab the action just ran on (execOnLeasedTab records it), never the tab
+  // an earlier browser_snapshot looked at: that one is not this call's subject.
+  const tabId = ctx.session.lastLeasedTab;
   if (!tabId)
     return {
       error: "no leased tab; call browser_switch_tab or browser_open_tab first",

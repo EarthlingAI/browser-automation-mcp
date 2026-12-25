@@ -55,7 +55,7 @@ export function registerTabTools(
     action: "tab",
     title: "List browser tabs",
     description:
-      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, url, title, windowId, active, incognito, browser, and leasedBy. So that no tab's sign-in codes or tokens reach you, url is the site only and code-like words in title are cut, each cut shown as …; tell similar tabs apart with `query`, which matches the full address and title, or claim a tab and snapshot it. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
       `With browser:"engine", when the engine browser is not running the host application may start it first and the call waits until it is ready — up to ${HOST_BROWSER_START_LIMIT_MS / 1000} s; without \`browser\` nothing is started and only connected browsers are listed.`,
     annotations: {
       readOnlyHint: true,
@@ -67,7 +67,7 @@ export function registerTabTools(
       query: z
         .string()
         .optional()
-        .describe("Substring filter on title/URL (case-insensitive)."),
+        .describe("Substring filter on the full title/URL, including parts the result cuts (case-insensitive)."),
       browser: listBrowserSchema,
     },
     handler: async ({ query, browser }) => {
@@ -202,7 +202,7 @@ export function registerTabTools(
     action: "tab",
     title: "Claim a tab lease",
     description:
-      "Claim the lease on an existing tab so this session can act on it. Errors with leasedBy if held; pass force:true with a reason to revoke. Returns the previously-active tab so the agent can restore focus later if desired. Call browser_release_tab when you finish controlling the tab so other sessions can claim it.",
+      "Claim the lease on an existing tab so this session can act on it. Errors with leasedBy if held; pass force:true with a reason to revoke. Returns previousActiveTab, the id of the tab the user had in front (null if none), so you can restore focus later if desired. Call browser_release_tab when you finish controlling the tab so other sessions can claim it.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -276,7 +276,7 @@ export function registerTabTools(
       "Set the visibility level of the leased tab along an ordered spectrum. " +
       '"background" — drop focus-emulation; the tab returns to Chrome\'s natural background throttling (~0fps requestAnimationFrame). ' +
       '"render" (default) — enable CDP focus-emulation so a backgrounded canvas SPA (Google Sheets, Figma, Miro) renders as if visible+focused, WITHOUT raising the window or stealing focus. Screenshots and on-screen selection/scroll/menu rendering become faithful; also use it to watch a background auth/OAuth or redirect flow paint faithfully as it runs. This is a rendering/visibility aid, NOT an input precondition — synthetic events and ordinary actions reach the page regardless. ' +
-      '"foreground" — the SOLE focus-steal: genuinely raises the browser window and activates the tab, stealing the user\'s focus. Reserve for focus-dependent flows emulation can\'t satisfy: OS file pickers, clipboard-paste permission prompts, drag-and-drop, native :focus-gated UI. Returns previousActiveTab so you can restore the user\'s prior tab afterward. ' +
+      '"foreground" — the SOLE focus-steal: genuinely raises the browser window and activates the tab, stealing the user\'s focus. Reserve for focus-dependent flows emulation can\'t satisfy: OS file pickers, clipboard-paste permission prompts, drag-and-drop, native :focus-gated UI. Returns previousActiveTab (its id) so you can restore the user\'s prior tab afterward. ' +
       '"show" — let the user see the page: in the engine browser it is shown to the user in the host application\'s viewer without taking focus; in Chrome it is the same as "foreground". ' +
       'Most canvas/rendering needs are met by "render" — only escalate to "foreground" when a native focus gate truly requires it.',
     annotations: {

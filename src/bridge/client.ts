@@ -14,6 +14,7 @@ import {
   TabId,
   TabEnvState,
 } from "../protocol";
+import { reduceEnv, reduceResult, reduceTabMeta } from "./other-tabs";
 import { mayTargetEngine, targetsEngine, wakeHostBrowser } from "./wake";
 
 /** First daemon protocol with browser_state + await_engine (host browser wake). */
@@ -484,12 +485,15 @@ export class DaemonClient {
       this.pending.set(id, (msg) => {
         // Env riding on the daemon response (exec only). Both paths — an
         // errored action still surfaces what happened in the environment.
-        if (req.type === "exec") this.noteEnv(req.tabId, msg.env);
+        if (req.type === "exec") this.noteEnv(req.tabId, reduceEnv(msg.env));
         // Acted-tab identity for the surface member (exec only; ok AND error).
         // Later hops on the same tool call overwrite — the last exec is the
         // acted tab (its auto-snapshot / probes run on the same tab).
-        if (req.type === "exec" && msg.tab) this.pendingTab = msg.tab;
-        if (msg.ok) resolve(msg.result);
+        if (req.type === "exec" && msg.tab) {
+          const refused = !msg.ok && (msg.error === "lease_required" || msg.kind === "not_agent_page");
+          this.pendingTab = reduceTabMeta(msg.tab, refused);
+        }
+        if (msg.ok) resolve(reduceResult(req, msg.result));
         else {
           const err: any = new Error(msg.error);
           err.leasedBy = msg.leasedBy;
