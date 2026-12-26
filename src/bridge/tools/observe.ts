@@ -7,7 +7,7 @@ import {
   updateSnapshotParams,
   targetTab,
 } from "../registry";
-import { coerceToArray, coerceBoolean } from "./coerce";
+import { coerceToArray, coerceBoolean, tabIdSchema } from "./coerce";
 import { runUnifiedCapture } from "./capture";
 import { saveToPathSchema, saveTreeToPathSchema } from "./save";
 
@@ -45,11 +45,7 @@ export function registerObserveTools(
       openWorldHint: true,
     },
     schema: {
-      tabId: z
-        .coerce.number()
-        .int()
-        .optional()
-        .describe("Tab to snapshot. Defaults to the most recently leased tab."),
+      tabId: tabIdSchema.describe("Tab to snapshot. Defaults to the most recently leased tab."),
       detail: z
         .enum(["standard", "full"])
         .default("standard")
@@ -193,7 +189,7 @@ export function registerObserveTools(
       openWorldHint: true,
     },
     schema: {
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       limit: z.coerce.number().int().min(1).max(500).default(50),
       cursor: z
         .string()
@@ -217,7 +213,7 @@ export function registerObserveTools(
       openWorldHint: true,
     },
     schema: {
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       limit: z.coerce.number().int().min(1).max(500).default(50),
       cursor: z
         .string()

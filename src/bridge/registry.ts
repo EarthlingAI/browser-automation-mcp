@@ -137,10 +137,23 @@ const COUNT_WRAPPED_TOOLS = new Set([
   "browser_cookies",
 ]);
 
-export function registerTool<S extends ZodRawShape>(
+/** What one call gives the envelope: the JSON payload, and an image block if any. */
+interface CallOutcome {
+  payload: unknown;
+  image?: ImagePayload;
+}
+
+/**
+ * Register a tool whose every call runs as its own `ToolCall` and leaves through
+ * the one result/error envelope. `takeEnv()` clears what it returns, so each
+ * outcome reads it once, after the work.
+ */
+function registerWithEnvelope<S extends ZodRawShape>(
   server: McpServer,
   ctx: ToolContext,
   def: ToolDef<S>,
+  inputSchema: ZodRawShape,
+  run: (args: any) => Promise<CallOutcome>,
 ): void {
   // Cast the McpServer to `any` only for the registerTool call: the SDK's
   // ZodRawShapeCompat constraint blows up under deep generic instantiation
@@ -151,40 +164,32 @@ export function registerTool<S extends ZodRawShape>(
     {
       title: def.title,
       description: def.description,
-      inputSchema: def.schema,
+      inputSchema,
       annotations: def.annotations,
     },
     (args: any) => runToolCall(new ToolCall(ctx.session.lastLeasedTab), async () => {
       try {
-        const result = await def.handler(args, ctx);
-        // CaptureResult shape `{ payload, image? }` — unified-capture tools
-        // (browser_snapshot) return this so the wrapper can emit a mixed
-        // image+text MCP envelope.
-        if (isCaptureResult(result)) {
-          return toolResult(
-            result.payload,
-            def.name,
-            result.image,
-            ctx.daemon.takeEnv(),
-            def.action,
-          );
-        }
-        return toolResult(
-          result,
-          def.name,
-          undefined,
-          ctx.daemon.takeEnv(),
-          def.action,
-        );
+        const { payload, image } = await run(args);
+        return toolResult(payload, def.name, image, ctx.daemon.takeEnv(), def.action);
       } catch (err: any) {
-        return toolError(
-          err,
-          ctx.daemon.takeEnv(),
-          def.action,
-        );
+        return toolError(err, ctx.daemon.takeEnv(), def.action);
       }
     }),
   );
+}
+
+export function registerTool<S extends ZodRawShape>(
+  server: McpServer,
+  ctx: ToolContext,
+  def: ToolDef<S>,
+): void {
+  registerWithEnvelope(server, ctx, def, def.schema, async (args) => {
+    const result = await def.handler(args, ctx);
+    // CaptureResult shape `{ payload, image? }` — unified-capture tools
+    // (browser_snapshot) return this so the wrapper can emit a mixed
+    // image+text MCP envelope.
+    return isCaptureResult(result) ? result : { payload: result };
+  });
 }
 
 /** Duck-type for the CaptureResult shape from `tools/capture.ts`. Lives here
@@ -209,76 +214,53 @@ export function registerActionTool<S extends ZodRawShape>(
   def: ToolDef<S>,
 ): void {
   const augmented = { ...def.schema, ...AUTO_SNAPSHOT_FIELDS };
-  (server as any).registerTool(
-    def.name,
-    {
-      title: def.title,
-      description: def.description,
-      inputSchema: augmented,
-      annotations: def.annotations,
-    },
-    (args: any) => runToolCall(new ToolCall(ctx.session.lastLeasedTab), async () => {
-      const {
-        snapshot: doSnap,
-        delay,
-        wait_for_settle,
-        settle_timeout,
-        ...rest
-      } = args;
-      try {
-        // Applied to the handler's first settle-capable command only
-        // (execOnLeasedTab clears it), so a multi-hop handler waits once.
-        currentCall()!.settle = parseSettle(wait_for_settle, settle_timeout);
-        const result = await def.handler(rest, ctx);
-        // Action fired — mark refs stale. Refs aren't invalidated wholesale
-        // (they're non-evicting); this just forces the next action's ref
-        // through a liveness probe (refNeedsVerification) so a since-removed
-        // element errors cleanly. Auto-snapshot flips it back to fresh. Skip
-        // for read-only action tools (currently just browser_wait_for) — a pure
-        // wait changes nothing.
-        if (!def.readOnly) ctx.session.isStale = true;
-        // Build the response envelope. Spreading `{...result}` on a primitive
-        // (the bug behind Issue #2: `browser_evaluate("location.href")` came
-        // back as `{0:"h",1:"t",2:"t",...}`) is wrong because spreading a
-        // string produces a char-indexed object. Detect primitives and array
-        // results and wrap them under a `result` key instead.
-        const payload: Record<string, unknown> =
-          result !== null &&
-          typeof result === "object" &&
-          !Array.isArray(result)
-            ? { ...(result as Record<string, unknown>) }
-            : { result };
-        let imageForEnvelope: ImagePayload | undefined;
-        if (doSnap) {
-          if (delay > 0) await new Promise((r) => setTimeout(r, delay * 1000));
-          const snap = await replaySnapshot(ctx);
-          // CaptureResult shape on success — extract image into the outer
-          // envelope so the agent's vision sees ONE annotated picture per
-          // action, not the JSON-buried bytes. On error stub, the whole
-          // {error,...} object becomes the snapshot payload as before.
-          if (isCaptureResult(snap)) {
-            payload.snapshot = snap.payload;
-            imageForEnvelope = snap.image;
-          } else {
-            payload.snapshot = snap;
-          }
-        }
-        return toolResult(
-          payload,
-          def.name,
-          imageForEnvelope,
-          ctx.daemon.takeEnv(),
-          def.action,
-        );
-      } catch (err: any) {
-        return toolError(
-          err,
-          ctx.daemon.takeEnv(),
-          def.action,
-        );
+  registerWithEnvelope(server, ctx, def, augmented, async (args) => {
+    const {
+      snapshot: doSnap,
+      delay,
+      wait_for_settle,
+      settle_timeout,
+      ...rest
+    } = args;
+    // Applied to the handler's first settle-capable command only
+    // (execOnLeasedTab clears it), so a multi-hop handler waits once.
+    currentCall()!.settle = parseSettle(wait_for_settle, settle_timeout);
+    const result = await def.handler(rest, ctx);
+    // Action fired — mark refs stale. Refs aren't invalidated wholesale
+    // (they're non-evicting); this just forces the next action's ref
+    // through a liveness probe (refNeedsVerification) so a since-removed
+    // element errors cleanly. Auto-snapshot flips it back to fresh. Skip
+    // for read-only action tools (currently just browser_wait_for) — a pure
+    // wait changes nothing.
+    if (!def.readOnly) ctx.session.isStale = true;
+    // Build the response envelope. Spreading `{...result}` on a primitive
+    // (the bug behind Issue #2: `browser_evaluate("location.href")` came
+    // back as `{0:"h",1:"t",2:"t",...}`) is wrong because spreading a
+    // string produces a char-indexed object. Detect primitives and array
+    // results and wrap them under a `result` key instead.
+    const payload: Record<string, unknown> =
+      result !== null &&
+      typeof result === "object" &&
+      !Array.isArray(result)
+        ? { ...(result as Record<string, unknown>) }
+        : { result };
+    let imageForEnvelope: ImagePayload | undefined;
+    if (doSnap) {
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay * 1000));
+      const snap = await replaySnapshot(ctx);
+      // CaptureResult shape on success — extract image into the outer
+      // envelope so the agent's vision sees ONE annotated picture per
+      // action, not the JSON-buried bytes. On error stub, the whole
+      // {error,...} object becomes the snapshot payload as before.
+      if (isCaptureResult(snap)) {
+        payload.snapshot = snap.payload;
+        imageForEnvelope = snap.image;
+      } else {
+        payload.snapshot = snap;
       }
-    }),
-  );
+    }
+    return { payload, image: imageForEnvelope };
+  });
 }
 
 export async function replaySnapshot(ctx: ToolContext): Promise<unknown> {

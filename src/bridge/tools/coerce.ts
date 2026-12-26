@@ -8,6 +8,11 @@
  * the contract is robust to that variance.
  */
 
+import { z } from "zod";
+
+/** Optional tab id. Add `.describe()` where a tool says what omitting it means. */
+export const tabIdSchema = z.coerce.number().int().optional();
+
 /** Accepts an array, a JSON-encoded array string, or a single value (wraps it). */
 export const coerceToArray = (v: unknown): unknown => {
   if (v === undefined || v === null) return v;

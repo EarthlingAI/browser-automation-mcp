@@ -56,6 +56,19 @@ export function getOutputsDir(): string {
 }
 
 /**
+ * An agent-supplied path made absolute (relative → outputs dir), with any `..`
+ * segment rejected. Callers run it before their extension check so traversal
+ * errors win over extension errors (the former is a security concern, the
+ * latter merely structural).
+ */
+function resolveAgentPath(param: string, value: string): string {
+  if (value.split(/[/\\]/).some((seg) => seg === "..")) {
+    throw new Error(`${param} "${value}" contains ".." which is not allowed`);
+  }
+  return isAbsolute(value) ? value : resolve(getOutputsDir(), value);
+}
+
+/**
  * Resolve the agent's `save_to_path` arg into `{path, format}`. Format is
  * always resolved (used by the capture pipeline even when no save happens).
  *
@@ -83,14 +96,7 @@ export function resolveSavePath(
       format: FORMAT_BY_EXT[AUTO_NAME_EXT]!,
     };
   }
-  // String path. Reject `..` segments first so traversal errors win over
-  // extension errors (the former is a security concern, the latter merely
-  // structural).
-  if (value.split(/[/\\]/).some((seg) => seg === "..")) {
-    throw new Error(
-      `save_to_path "${value}" contains ".." which is not allowed`,
-    );
-  }
+  const path = resolveAgentPath("save_to_path", value);
   const ext = extname(value).toLowerCase();
   const format = FORMAT_BY_EXT[ext];
   if (!format) {
@@ -98,8 +104,7 @@ export function resolveSavePath(
       `save_to_path "${value}" has unsupported extension "${ext || "(none)"}" — use one of: ${Object.keys(FORMAT_BY_EXT).join(", ")}`,
     );
   }
-  const absolute = isAbsolute(value) ? value : resolve(getOutputsDir(), value);
-  return { path: absolute, format };
+  return { path, format };
 }
 
 // ── Auto-saved file retention ────────────────────────────────────────────────
@@ -213,12 +218,7 @@ export function resolveDownloadSavePath(
   if (value === true) {
     return resolve(getOutputsDir(), `fetch_${Date.now()}${autoExt}`);
   }
-  if (value.split(/[/\\]/).some((seg) => seg === "..")) {
-    throw new Error(
-      `save_to_path "${value}" contains ".." which is not allowed`,
-    );
-  }
-  return isAbsolute(value) ? value : resolve(getOutputsDir(), value);
+  return resolveAgentPath("save_to_path", value);
 }
 
 // ── Tree offload (`save_tree_to_path`) — text-file variants of the image-save
@@ -248,18 +248,14 @@ export function resolveTreeSavePath(
       `tree_${tabId}_${Date.now()}${TREE_AUTO_NAME_EXT}`,
     );
   }
-  if (value.split(/[/\\]/).some((seg) => seg === "..")) {
-    throw new Error(
-      `save_tree_to_path "${value}" contains ".." which is not allowed`,
-    );
-  }
+  const path = resolveAgentPath("save_tree_to_path", value);
   const ext = extname(value).toLowerCase();
   if (!TREE_EXTS.includes(ext)) {
     throw new Error(
       `save_tree_to_path "${value}" has unsupported extension "${ext || "(none)"}" — use one of: ${TREE_EXTS.join(", ")}`,
     );
   }
-  return isAbsolute(value) ? value : resolve(getOutputsDir(), value);
+  return path;
 }
 
 export function writeText(absolutePath: string, text: string): void {
@@ -267,6 +263,14 @@ export function writeText(absolutePath: string, text: string): void {
   writeFileSync(absolutePath, text, "utf8");
   pruneIfAutoSaved(absolutePath);
 }
+
+/**
+ * Base of every save field: `false` (default), `true`, or a path. A factory, not
+ * a shared instance: two fields of one tool built on the same zod object would
+ * be published as a `$ref`.
+ */
+const booleanOrPath = () =>
+  z.preprocess(coerceBoolean, z.union([z.string().min(1), z.boolean()])).default(false);
 
 /**
  * Schema for `save_to_path` — used by `browser_snapshot`. Two-stage validation:
@@ -278,15 +282,7 @@ export function writeText(absolutePath: string, text: string): void {
  *   2. `.refine(...)` validates the extension at schema-time so an unsupported
  *      extension surfaces as an InputValidationError BEFORE any capture work.
  */
-export const saveToPathSchema = z
-  .preprocess(
-    (v) => {
-      const coerced = coerceBoolean(v);
-      return typeof coerced === "boolean" ? coerced : v;
-    },
-    z.union([z.string().min(1), z.boolean()]),
-  )
-  .default(false)
+export const saveToPathSchema = booleanOrPath()
   .refine(
     (v) => {
       if (typeof v !== "string") return true;
@@ -310,15 +306,7 @@ export const saveToPathSchema = z
  * file. Boolean-coerce before the union (so stringified "true"/"false" don't
  * become literal paths); NO extension gate (a fetch body may be any type).
  */
-export const downloadSaveToPathSchema = z
-  .preprocess(
-    (v) => {
-      const coerced = coerceBoolean(v);
-      return typeof coerced === "boolean" ? coerced : v;
-    },
-    z.union([z.string().min(1), z.boolean()]),
-  )
-  .default(false)
+export const downloadSaveToPathSchema = booleanOrPath()
   .describe(
     "Write the response body to a file and return its path as `fetchedTo` — the escape " +
       "hatch for bodies too big to inline. false (default) — inline only (cut to max_inline_bytes). " +
@@ -334,15 +322,7 @@ export const downloadSaveToPathSchema = z
  * stringified `"true"`/`"false"` don't become literal paths; extension gated
  * at schema time).
  */
-export const saveTreeToPathSchema = z
-  .preprocess(
-    (v) => {
-      const coerced = coerceBoolean(v);
-      return typeof coerced === "boolean" ? coerced : v;
-    },
-    z.union([z.string().min(1), z.boolean()]),
-  )
-  .default(false)
+export const saveTreeToPathSchema = booleanOrPath()
   .refine(
     (v) => {
       if (typeof v !== "string") return true;

@@ -9,7 +9,7 @@ import {
 } from "../registry";
 import { TabInfo } from "../../protocol";
 import { TAB_ID_STRIDE } from "../../daemon/browsers";
-import { coerceBoolean } from "./coerce";
+import { coerceBoolean, tabIdSchema } from "./coerce";
 import { HOST_BROWSER_START_LIMIT_MS } from "../wake";
 import { DEFAULT_BROWSER_ENV, DefaultBrowser } from "../meta";
 
@@ -37,6 +37,8 @@ const listBrowserSchema = z
   .describe(
     `Narrow to one browser. Omit to list every browser you can reach. "chrome" = the user's own Chrome; ${ENGINE_DESC}.`,
   );
+
+const leasedTabIdSchema = tabIdSchema.describe("Tab id. Omit to use the current leased tab.");
 
 /** Engine-browser tab ids are offset by the daemon; chrome ids are not. */
 function isEngineTab(tabId: number | undefined): boolean {
@@ -246,11 +248,7 @@ export function registerTabTools(
       openWorldHint: true,
     },
     schema: {
-      tabId: z
-        .coerce.number()
-        .int()
-        .optional()
-        .describe("Tab id to release. Omit to release all."),
+      tabId: tabIdSchema.describe("Tab id to release. Omit to release all."),
     },
     handler: async ({ tabId }) => {
       const r = await ctx.daemon.send({ type: "release_tab", tabId });
@@ -296,11 +294,7 @@ export function registerTabTools(
             '"foreground" = raise the window and steal focus (the only level that does); ' +
             '"show" = engine browser: shown to the user in the host application\'s viewer without taking focus; Chrome: same as "foreground".',
         ),
-      tabId: z
-        .coerce.number()
-        .int()
-        .optional()
-        .describe("Tab id. Omit to use the current leased tab."),
+      tabId: leasedTabIdSchema,
     },
     handler: async ({ level, tabId }) => {
       const target = targetTab(ctx, tabId);
@@ -339,11 +333,7 @@ export function registerTabTools(
         .min(1)
         .max(16384)
         .describe("Viewport height in CSS pixels."),
-      tabId: z
-        .coerce.number()
-        .int()
-        .optional()
-        .describe("Tab id. Omit to use the current leased tab."),
+      tabId: leasedTabIdSchema,
     },
     handler: async ({ width, height, tabId }) =>
       execOnLeasedTab(ctx, tabId, { kind: "resize", width, height }),
@@ -391,11 +381,7 @@ export function registerTabTools(
         .describe(
           "Disarm any existing handler on this tab. Mutually exclusive with disposition.",
         ),
-      tabId: z
-        .coerce.number()
-        .int()
-        .optional()
-        .describe("Tab id. Omit to use the current leased tab."),
+      tabId: leasedTabIdSchema,
     },
     handler: async ({ disposition, promptText, lifetime, clear, tabId }) => {
       // xor validation BEFORE any daemon hop: caller must arm xor clear.

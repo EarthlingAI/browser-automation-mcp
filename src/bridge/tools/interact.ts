@@ -14,7 +14,7 @@ import {
   NO_TAB_MESSAGE,
 } from "../registry";
 import { currentCall } from "../call";
-import { coerceToArray, coerceLiteralNumber, coerceBoolean } from "./coerce";
+import { coerceToArray, coerceLiteralNumber, coerceBoolean, tabIdSchema } from "./coerce";
 
 const UPLOAD_MAX_FILES = 10;
 const UPLOAD_MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -106,6 +106,15 @@ const ACTION_SOFT: import("@modelcontextprotocol/sdk/types.js").ToolAnnotations 
     openWorldHint: true,
   };
 
+const buttonSchema = z.enum(["left", "right", "middle"]).default("left");
+const clickCountSchema = z.preprocess(
+  coerceLiteralNumber,
+  z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
+);
+const clickModifiersSchema = z
+  .preprocess(coerceToArray, z.array(z.string()).optional())
+  .describe('Keys held during click, e.g. ["Control"], ["Shift"].');
+
 export function registerInteractTools(
   server: McpServer,
   ctx: ToolContext,
@@ -123,7 +132,7 @@ export function registerInteractTools(
         .url()
         .optional()
         .describe("URL to navigate to. Omit to reload the current page."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       waitUntil: z
         .enum(["load", "domcontentloaded"])
         .default("domcontentloaded"),
@@ -140,7 +149,7 @@ export function registerInteractTools(
       "Go back to the previous entry in the leased tab's history, including pages you navigated to yourself (unlike the browser's Back button, it never skips entries the user did not interact with). Fails with no_earlier_page, changing nothing, when there is no earlier page — the tab was opened at this page, or only its initial blank page lies before it; use browser_navigate with a URL instead.",
     annotations: ACTION_WRITE,
     schema: {
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ tabId }) =>
       execOnLeasedTab(ctx, tabId, { kind: "navigate_back" }),
@@ -155,15 +164,10 @@ export function registerInteractTools(
     annotations: ACTION_WRITE,
     schema: {
       ref: z.string().describe('Element ref from browser_snapshot (e.g. "5").'),
-      tabId: z.coerce.number().int().optional(),
-      button: z.enum(["left", "right", "middle"]).default("left"),
-      clickCount: z.preprocess(
-        coerceLiteralNumber,
-        z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
-      ),
-      modifiers: z
-        .preprocess(coerceToArray, z.array(z.string()).optional())
-        .describe('Keys held during click, e.g. ["Control"], ["Shift"].'),
+      tabId: tabIdSchema,
+      button: buttonSchema,
+      clickCount: clickCountSchema,
+      modifiers: clickModifiersSchema,
       trusted: z
         .preprocess(coerceBoolean, z.boolean().default(false))
         .describe(
@@ -238,15 +242,10 @@ export function registerInteractTools(
     schema: {
       x: z.coerce.number().describe("Viewport X in CSS pixels (left origin)."),
       y: z.coerce.number().describe("Viewport Y in CSS pixels (top origin)."),
-      tabId: z.coerce.number().int().optional(),
-      button: z.enum(["left", "right", "middle"]).default("left"),
-      clickCount: z.preprocess(
-        coerceLiteralNumber,
-        z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
-      ),
-      modifiers: z
-        .preprocess(coerceToArray, z.array(z.string()).optional())
-        .describe('Keys held during click, e.g. ["Control"], ["Shift"].'),
+      tabId: tabIdSchema,
+      button: buttonSchema,
+      clickCount: clickCountSchema,
+      modifiers: clickModifiersSchema,
     },
     handler: async ({ x, y, tabId, button, clickCount, modifiers }) => {
       assertInViewport(ctx, x, y);
@@ -282,8 +281,8 @@ export function registerInteractTools(
             .min(2),
         )
         .describe("Ordered viewport coordinates to trace; minimum 2."),
-      tabId: z.coerce.number().int().optional(),
-      button: z.enum(["left", "right", "middle"]).default("left"),
+      tabId: tabIdSchema,
+      button: buttonSchema,
     },
     handler: async ({ points, tabId, button }) => {
       for (const p of points) assertInViewport(ctx, p.x, p.y);
@@ -301,7 +300,7 @@ export function registerInteractTools(
     schema: {
       ref: z.string(),
       text: z.string(),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       append: z.preprocess(coerceBoolean, z.boolean().default(false)),
       trusted: z.preprocess(coerceBoolean, z.boolean().default(false)),
     },
@@ -319,7 +318,7 @@ export function registerInteractTools(
     schema: {
       ref: z.string(),
       value: z.string().describe("Option value or visible label."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ ref, value, tabId }) =>
       execOnLeasedTab(ctx, tabId, { kind: "select_option", ref, value }),
@@ -359,7 +358,7 @@ export function registerInteractTools(
             .min(1),
         )
         .describe("Fields to fill, applied in order."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ fields, tabId }) => {
       // Batch fill: clear the wrapper's pending settle so no field stalls
@@ -413,7 +412,7 @@ export function registerInteractTools(
     annotations: ACTION_SOFT,
     schema: {
       ref: z.string(),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ ref, tabId }) =>
       execOnLeasedTab(ctx, tabId, { kind: "hover", ref }),
@@ -431,7 +430,7 @@ export function registerInteractTools(
         .string()
         .optional()
         .describe("Element ref to scroll. Omit to scroll the page."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       deltaY: z.coerce.number().default(400),
       deltaX: z.coerce.number().default(0),
     },
@@ -460,7 +459,7 @@ export function registerInteractTools(
       files: z
         .preprocess(coerceToArray, z.array(z.string()).min(1))
         .describe("Absolute paths to local files."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ ref, selector, files, tabId }) => {
       // At most one target — MCP tool schemas are a flat ZodRawShape with no
@@ -524,7 +523,7 @@ export function registerInteractTools(
         .describe(
           'Event family: "auto" (pick by the source\'s draggable flag), "native" (HTML5 DnD events), or "pointer" (mouse/pointer sequence).',
         ),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ ref, targetRef, mechanism, tabId }) => {
       // The source `ref` is validated + liveness-probed by execOnLeasedTab.
@@ -565,7 +564,7 @@ export function registerInteractTools(
       files: z
         .preprocess(coerceToArray, z.array(z.string()).min(1))
         .describe("Absolute paths to local files to drop."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ ref, files, tabId }) => {
       const payloads = readUploadPayloads(files);
@@ -582,7 +581,7 @@ export function registerInteractTools(
     annotations: ACTION_WRITE,
     schema: {
       key: z.string().describe('e.g. "Enter", "Tab", "a", "F5".'),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       modifiers: z
         .preprocess(coerceToArray, z.array(z.string()).optional())
         .describe('e.g. ["Control"], ["Shift", "Alt"].'),
@@ -609,7 +608,7 @@ export function registerInteractTools(
         .describe(
           "JS expression; the value of the last expression is returned.",
         ),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
       timeout: z
         .coerce.number()
         .int()
@@ -655,7 +654,7 @@ export function registerInteractTools(
         .describe(
           'Optional rich-HTML payload for op:"write" (e.g. "<table>…</table>" so a paste lands as multiple cells). Ignored for read.',
         ),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({ op, text, html, tabId }) => {
       if (op === "write") {
@@ -710,7 +709,7 @@ export function registerInteractTools(
         .max(5000)
         .default(250)
         .describe("Polling interval for `condition` mode."),
-      tabId: z.coerce.number().int().optional(),
+      tabId: tabIdSchema,
     },
     handler: async ({
       selector,

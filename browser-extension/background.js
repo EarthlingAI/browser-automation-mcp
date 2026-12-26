@@ -533,6 +533,14 @@ async function heldTabUrls() {
   return urls;
 }
 
+function originOrEmpty(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
 function hostUnder(host, domain) {
   const d = String(domain).replace(/^\./, "").toLowerCase();
   const h = String(host).toLowerCase();
@@ -860,6 +868,18 @@ async function watchDomSettle(tabId, timeout) {
   }
 }
 
+/**
+ * Listen to one webRequest event for a tab. `cb` must still check
+ * `details.tabId`: where Chrome rejects a tab-scoped filter, it hears every tab.
+ */
+function listenTabRequests(event, tabId, cb) {
+  try {
+    event.addListener(cb, { urls: ["<all_urls>"], tabId });
+  } catch {
+    event.addListener(cb, { urls: ["<all_urls>"] });
+  }
+}
+
 function watchNetworkSettle(tabId, timeout) {
   return new Promise((resolve) => {
     const t0 = Date.now();
@@ -876,25 +896,12 @@ function watchNetworkSettle(tabId, timeout) {
     // Cast to `any` so TS's chrome.webRequest typings don't insist on a
     // BlockingResponse return — we never opt into blocking mode (no
     // "blocking" in extraInfoSpec), so a void listener is safe at runtime.
-    // The cast at the declaration site covers all three references below
-    // (removeListener + two addListener overloads).
     const onReq = /** @type {any} */ (
       (details) => {
         if (details.tabId === tabId) finalize("network");
       }
     );
-    try {
-      chrome.webRequest.onBeforeRequest.addListener(onReq, {
-        urls: ["<all_urls>"],
-        tabId,
-      });
-    } catch {
-      // tabId-scoped filter not supported in this Chrome; fall back to all and
-      // filter in callback.
-      chrome.webRequest.onBeforeRequest.addListener(onReq, {
-        urls: ["<all_urls>"],
-      });
-    }
+    listenTabRequests(chrome.webRequest.onBeforeRequest, tabId, onReq);
     const timer = setTimeout(() => finalize("timeout"), timeout);
   });
 }
@@ -938,16 +945,6 @@ function runWaitForNetworkIdle(tabId, c) {
       }
     );
 
-    const addFilter = (event, cb) => {
-      try {
-        event.addListener(cb, { urls: ["<all_urls>"], tabId });
-      } catch {
-        // tabId-scoped filter not supported in this Chrome; fall back to all
-        // and filter in the callback (the `details.tabId !== tabId` guard above).
-        event.addListener(cb, { urls: ["<all_urls>"] });
-      }
-    };
-
     const finish = (result) => {
       if (done) return;
       done = true;
@@ -964,9 +961,9 @@ function runWaitForNetworkIdle(tabId, c) {
       resolve(result);
     };
 
-    addFilter(chrome.webRequest.onBeforeRequest, onStart);
-    addFilter(chrome.webRequest.onCompleted, onEnd);
-    addFilter(chrome.webRequest.onErrorOccurred, onEnd);
+    listenTabRequests(chrome.webRequest.onBeforeRequest, tabId, onStart);
+    listenTabRequests(chrome.webRequest.onCompleted, tabId, onEnd);
+    listenTabRequests(chrome.webRequest.onErrorOccurred, tabId, onEnd);
 
     const poll = setInterval(() => {
       const now = Date.now();
@@ -1033,7 +1030,7 @@ async function dispatchInner(req) {
       return getFocusedTab();
     case "tabs_create":
       if (ENGINE_ROLE) return engineOpenTab(c.url, !!c.show);
-      return createTab(c.url, c.background !== false, c.settle, c.windowId, c.incognito);
+      return createTab(c.url, c.background !== false, c.windowId, c.incognito);
     case "tabs_remove":
       return removeTab(c.tabId);
     case "fetch":
@@ -1041,9 +1038,9 @@ async function dispatchInner(req) {
     case "cookies":
       return readCookies(c.filter);
     case "navigate":
-      return navigate(tabId, c.url, c.waitUntil, c.settle);
+      return navigate(tabId, c.url, c.waitUntil);
     case "navigate_back":
-      return navigateBack(tabId, c.settle);
+      return navigateBack(tabId);
     case "snapshot_capture":
       return doSnapshotCapture(tabId, c);
     case "annotate_image":
@@ -1139,14 +1136,7 @@ async function queryTabs(query) {
   // Engine role: only the pages this agent may use — the engine's own
   // watch/fetch/lease tabs are never listed.
   const tabs = (await chrome.tabs.query({})).filter((t) => guard.tabAllowed(t.id));
-  const mapped = tabs.map((t) => ({
-    id: t.id,
-    url: t.url ?? "",
-    title: t.title ?? "",
-    windowId: t.windowId,
-    active: !!t.active,
-    incognito: !!t.incognito,
-  }));
+  const mapped = tabs.map((t) => ({ ...tabInfoOf(t), incognito: !!t.incognito }));
   if (!query) return mapped;
   // Case-insensitive substring match against title OR url. Mirrors the
   // bridge-side `browser_list_tabs` query schema description so the agent's
@@ -1170,7 +1160,7 @@ async function getFocusedTab() {
   }
 }
 
-async function createTab(url, background, settle, windowId, incognito) {
+async function createTab(url, background, windowId, incognito) {
   const previousActiveTab = await getFocusedTab();
   let tab;
   if (incognito) {
@@ -1324,10 +1314,7 @@ async function runFetch(req) {
   let heldOrigins = null;
   if (ENGINE_ROLE) {
     heldOrigins = new Set((await heldTabUrls()).map((u) => u.origin));
-    let origin = "";
-    try {
-      origin = new URL(req.url).origin;
-    } catch {}
+    const origin = originOrEmpty(req.url);
     if (!heldOrigins.has(origin)) throw notAgentOrigin(`browser_fetch to ${origin || req.url}`);
   }
   const controller = new AbortController();
@@ -1359,10 +1346,7 @@ async function runFetch(req) {
 
   // A redirect may have left the held origins; don't hand that body back.
   if (heldOrigins) {
-    let finalOrigin = "";
-    try {
-      finalOrigin = new URL(res.url).origin;
-    } catch {}
+    const finalOrigin = originOrEmpty(res.url);
     if (finalOrigin && !heldOrigins.has(finalOrigin))
       throw notAgentOrigin(`a fetch that redirects to ${finalOrigin}`);
   }
@@ -1437,10 +1421,7 @@ async function readCookies(filter) {
     const held = await heldTabUrls();
     heldHosts = held.map((u) => u.hostname);
     if (filter.url) {
-      let origin = "";
-      try {
-        origin = new URL(filter.url).origin;
-      } catch {}
+      const origin = originOrEmpty(filter.url);
       if (!held.some((u) => u.origin === origin))
         throw notAgentOrigin(`reading cookies for ${origin || filter.url}`);
     }
@@ -1467,7 +1448,7 @@ async function readCookies(filter) {
   }));
 }
 
-async function navigate(tabId, url, waitUntil, _settle) {
+async function navigate(tabId, url, waitUntil) {
   // url omitted → reload the current tab. tabs.reload preserves the entry in
   // session history (vs. a fresh navigate, which would clobber it).
   const t0 = Date.now();
@@ -1500,7 +1481,7 @@ async function navigate(tabId, url, waitUntil, _settle) {
 // the lease-held session (#36), so this adds no infobar of its own. If the
 // attach is blocked (attachBlocked, #48), fall back to chrome.tabs.goBack,
 // which still works on entries the user interacted with.
-async function navigateBack(tabId, _settle) {
+async function navigateBack(tabId) {
   const t0 = Date.now();
   let history = null;
   try {
@@ -1913,18 +1894,7 @@ async function captureScreenshot(tabId, opts) {
       ...(format === "jpeg" ? { quality } : {}),
       captureBeyondViewport: false,
     };
-    const result = await new Promise((resolve, reject) => {
-      chrome.debugger.sendCommand(
-        { tabId },
-        "Page.captureScreenshot",
-        params,
-        (r) => {
-          if (chrome.runtime.lastError)
-            reject(new Error(chrome.runtime.lastError.message));
-          else resolve(r);
-        },
-      );
-    });
+    const result = await sendDebuggerCommand(tabId, "Page.captureScreenshot", params);
     let dataBase64 = result.data;
     let resized = null;
     // No-annotation path resize lives here (we won't make a second hop to
@@ -1959,15 +1929,27 @@ async function captureScreenshot(tabId, opts) {
   }
 }
 
-async function resizeImageBase64(b64, format, quality, maxWidth) {
-  // Service workers don't have <img>, but they do have createImageBitmap +
-  // OffscreenCanvas. Both are available on MV3 service worker context.
-  const mime = format === "jpeg" ? "image/jpeg" : "image/png";
+// Service workers don't have <img>, but they do have createImageBitmap +
+// OffscreenCanvas. Both are available on MV3 service worker context.
+const imageMime = (format) => (format === "jpeg" ? "image/jpeg" : "image/png");
+
+function decodeImage(b64, format) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const blob = new Blob([bytes], { type: mime });
-  const bmp = await createImageBitmap(blob);
+  return createImageBitmap(new Blob([bytes], { type: imageMime(format) }));
+}
+
+async function encodeCanvas(canvas, format, quality) {
+  const blob = await canvas.convertToBlob({
+    type: imageMime(format),
+    ...(format === "jpeg" ? { quality: quality / 100 } : {}),
+  });
+  return base64FromBytes(new Uint8Array(await blob.arrayBuffer()));
+}
+
+async function resizeImageBase64(b64, format, quality, maxWidth) {
+  const bmp = await decodeImage(b64, format);
   if (bmp.width <= maxWidth) {
     bmp.close?.();
     return null; // no need to resize
@@ -1979,14 +1961,7 @@ async function resizeImageBase64(b64, format, quality, maxWidth) {
   const ctx = canvas.getContext("2d");
   ctx.drawImage(bmp, 0, 0, w, h);
   bmp.close?.();
-  const outBlob = await canvas.convertToBlob({
-    type: mime,
-    ...(format === "jpeg" ? { quality: quality / 100 } : {}),
-  });
-  const buf = new Uint8Array(await outBlob.arrayBuffer());
-  let bin2 = "";
-  for (let i = 0; i < buf.length; i++) bin2 += String.fromCharCode(buf[i]);
-  return { dataBase64: btoa(bin2), width: w, height: h };
+  return { dataBase64: await encodeCanvas(canvas, format, quality), width: w, height: h };
 }
 
 /**
@@ -2000,12 +1975,7 @@ async function resizeImageBase64(b64, format, quality, maxWidth) {
  * so it never inherits the page's CSP and never injects scripts.
  */
 async function doAnnotateImage(c) {
-  const mime = c.format === "jpeg" ? "image/jpeg" : "image/png";
-  const bin = atob(c.imageBase64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const blob = new Blob([bytes], { type: mime });
-  let bmp = await createImageBitmap(blob);
+  const bmp = await decodeImage(c.imageBase64, c.format);
   let resizedTo = null;
 
   let imgW = bmp.width;
@@ -2096,16 +2066,9 @@ async function doAnnotateImage(c) {
     ctx.fillText(text, badgeX + padding, badgeY + padding);
   }
 
-  const outBlob = await canvas.convertToBlob({
-    type: mime,
-    ...(c.format === "jpeg" ? { quality: (c.quality ?? 70) / 100 } : {}),
-  });
-  const buf = new Uint8Array(await outBlob.arrayBuffer());
-  let outBin = "";
-  for (let i = 0; i < buf.length; i++) outBin += String.fromCharCode(buf[i]);
   return {
     format: c.format,
-    dataBase64: btoa(outBin),
+    dataBase64: await encodeCanvas(canvas, c.format, c.quality ?? 70),
     ...(resizedTo ? { resizedTo } : {}),
   };
 }
@@ -2120,6 +2083,14 @@ const detachTimers = new Map();
 // lease state went stale: daemon death (the WS close handler arms it for every
 // attached tab), a dropped `released` edge, or an action that raced a release.
 const DETACH_IDLE_MS = 180_000;
+
+function cancelDetachTimer(tabId) {
+  const t = detachTimers.get(tabId);
+  if (t) {
+    clearTimeout(t);
+    detachTimers.delete(tabId);
+  }
+}
 
 // Whether the extension believes this tab is currently lease-held by an agent
 // session. Driven by the daemon's `indicator_state` pushes — the same signal
@@ -2177,11 +2148,7 @@ const attachPromises = new Map(); // tabId → Promise<void>
 
 function debuggerAttach(tabId) {
   if (attached.has(tabId)) {
-    const t = detachTimers.get(tabId);
-    if (t) {
-      clearTimeout(t);
-      detachTimers.delete(tabId);
-    }
+    cancelDetachTimer(tabId);
     return Promise.resolve();
   }
   const inFlight = attachPromises.get(tabId);
@@ -2305,11 +2272,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   if (tabId == null) return;
   attached.delete(tabId);
-  const t = detachTimers.get(tabId);
-  if (t) {
-    clearTimeout(t);
-    detachTimers.delete(tabId);
-  }
+  cancelDetachTimer(tabId);
   if (
     isLeasedTab(tabId) &&
     reason !== "canceled_by_user" &&
@@ -2382,11 +2345,7 @@ function armOrphanDetach(tabId) {
  * will see emulation re-asserted on the next attach (by design).
  */
 function debuggerDetachNow(tabId) {
-  const t = detachTimers.get(tabId);
-  if (t) {
-    clearTimeout(t);
-    detachTimers.delete(tabId);
-  }
+  cancelDetachTimer(tabId);
   return new Promise((resolve) => {
     chrome.debugger.detach({ tabId }, () => {
       void chrome.runtime.lastError; // swallow — detach can race tab-close/external-detach
@@ -2607,18 +2566,20 @@ async function dispatchTrustedKey(tabId, key, modifierNames) {
   const mods = (modifierNames || []).map((m) => String(m).toLowerCase());
   const modBits = cdpModifierBits(mods);
   const modKeys = mods.map((m) => CDP_MODIFIER_KEYS[m]).filter(Boolean);
-  // Hold modifier keys down first so real browser shortcuts fire (Ctrl+A,
-  // Shift+Tab) — the bitfield alone makes the page see event.ctrlKey but
-  // doesn't always trigger the browser's own handling.
-  for (const mk of modKeys) {
-    await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
+  const sendModifierKey = (type, mk, modifiers) =>
+    sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
+      type,
       key: mk.key,
       code: mk.code,
       windowsVirtualKeyCode: mk.keyCode,
       nativeVirtualKeyCode: mk.keyCode,
-      modifiers: modBits,
+      modifiers,
     });
+  // Hold modifier keys down first so real browser shortcuts fire (Ctrl+A,
+  // Shift+Tab) — the bitfield alone makes the page see event.ctrlKey but
+  // doesn't always trigger the browser's own handling.
+  for (const mk of modKeys) {
+    await sendModifierKey("rawKeyDown", mk, modBits);
   }
   const ev = { ...keyEventFields(key), modifiers: modBits };
   // With a NON-Shift modifier held (Ctrl/Alt/Meta) the keystroke is a COMMAND,
@@ -2640,14 +2601,7 @@ async function dispatchTrustedKey(tabId, key, modifierNames) {
     ...ev,
   });
   for (const mk of [...modKeys].reverse()) {
-    await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: mk.key,
-      code: mk.code,
-      windowsVirtualKeyCode: mk.keyCode,
-      nativeVirtualKeyCode: mk.keyCode,
-      modifiers: 0,
-    });
+    await sendModifierKey("keyUp", mk, 0);
   }
   return { pressed: key, trusted: true };
 }
@@ -3074,17 +3028,21 @@ async function applyIndicatorState(tabId, state) {
   return { ok: true };
 }
 
+function setPageIndicator(tabId, state) {
+  return chrome.scripting.executeScript({
+    target: { tabId, allFrames: false },
+    func: (s) => globalThis.__mcpIndicator?.set?.(s),
+    args: [state],
+  });
+}
+
 async function pushIndicatorToPage(tabId, state) {
   // Engine role: the host application marks agent pages in its own UI.
   if (ENGINE_ROLE) return;
   if (!(await canInject(tabId))) return;
   try {
     await ensureIndicatorInjected(tabId);
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: false },
-      func: (s) => globalThis.__mcpIndicator?.set?.(s),
-      args: [state],
-    });
+    await setPageIndicator(tabId, state);
   } catch (e) {
     console.error(
       `[browser-bg] pushIndicatorToPage(${tabId}) failed:`,
@@ -3104,11 +3062,7 @@ async function ensureIndicatorInjected(tabId) {
     indicatorInjected.add(tabId);
     const cached = indicatorState.get(tabId);
     if (cached) {
-      await chrome.scripting.executeScript({
-        target: { tabId, allFrames: false },
-        func: (s) => globalThis.__mcpIndicator?.set?.(s),
-        args: [cached],
-      });
+      await setPageIndicator(tabId, cached);
     }
   } catch (e) {
     console.error(
@@ -3215,22 +3169,11 @@ async function runWaitForCondition(tabId, c) {
   try {
     const evalOnce = async () => {
       try {
-        const result = await new Promise((resolve, reject) => {
-          chrome.debugger.sendCommand(
-            { tabId },
-            "Runtime.evaluate",
-            {
-              expression,
-              returnByValue: true,
-              awaitPromise: true,
-              userGesture: false,
-            },
-            (r) => {
-              if (chrome.runtime.lastError)
-                reject(new Error(chrome.runtime.lastError.message));
-              else resolve(r);
-            },
-          );
+        const result = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: false,
         });
         if (result?.exceptionDetails) {
           const ex = result.exceptionDetails;
@@ -3358,23 +3301,12 @@ async function clipboardWrite(tabId, text, html) {
     await navigator.clipboard.write([new ClipboardItem(parts)]);
     return true;
   })()`;
-  const r = await new Promise((resolve, reject) => {
-    chrome.debugger.sendCommand(
-      { tabId },
-      "Runtime.evaluate",
-      {
-        expression,
-        awaitPromise: true,
-        returnByValue: true,
-        userGesture: true,
-        timeout: 5000,
-      },
-      (res) => {
-        if (chrome.runtime.lastError)
-          reject(new Error(chrome.runtime.lastError.message));
-        else resolve(res);
-      },
-    );
+  const r = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+    userGesture: true,
+    timeout: 5000,
   });
   if (r?.exceptionDetails) {
     const ex = r.exceptionDetails;
@@ -3419,18 +3351,7 @@ async function runEvaluate(tabId, expression, timeout) {
     // returns. Only set when the agent asked for it — without it the behaviour
     // (and the daemon's ~30s watchdog) is unchanged.
     if (timeout && timeout > 0) params.timeout = timeout;
-    const result = await new Promise((resolve, reject) => {
-      chrome.debugger.sendCommand(
-        { tabId },
-        "Runtime.evaluate",
-        params,
-        (r) => {
-          if (chrome.runtime.lastError)
-            reject(new Error(chrome.runtime.lastError.message));
-          else resolve(r);
-        },
-      );
-    });
+    const result = await sendDebuggerCommand(tabId, "Runtime.evaluate", params);
     if (result?.exceptionDetails) {
       const ex = result.exceptionDetails;
       const elapsedMs = Date.now() - startedAt;
@@ -3528,7 +3449,12 @@ function paginate(buf, limit, cursor) {
   const truncated = pool.length > items.length;
   const next_cursor =
     truncated && items.length > 0 ? String(items[0].seq) : undefined;
-  return { items, truncated, next_cursor };
+  return {
+    count: items.length,
+    items,
+    truncated,
+    ...(next_cursor ? { next_cursor } : {}),
+  };
 }
 
 const DEFAULT_NETWORK_TYPES = new Set(["xmlhttprequest", "fetch", "document"]);
@@ -3564,25 +3490,13 @@ function filterNetwork(buf, opts) {
 
 function getConsole(tabId, limit, cursor) {
   const buf = consoleBuffers.get(tabId) ?? [];
-  const page = paginate(buf, limit, cursor);
-  return {
-    count: page.items.length,
-    items: page.items,
-    truncated: page.truncated,
-    ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
-  };
+  return paginate(buf, limit, cursor);
 }
 
 function getNetwork(tabId, opts) {
   const buf = networkBuffers.get(tabId) ?? [];
   const filtered = filterNetwork(buf, opts);
-  const page = paginate(filtered, opts.limit ?? 50, opts.cursor);
-  return {
-    count: page.items.length,
-    items: page.items,
-    truncated: page.truncated,
-    ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
-  };
+  return paginate(filtered, opts.limit ?? 50, opts.cursor);
 }
 
 function recordNetwork(details) {
@@ -3655,11 +3569,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   // Chrome auto-detaches the debugger when the tab closes, so we don't call
   // chrome.debugger.detach here — just clear our in-memory state (cancelling any
   // pending idle-backstop timer) so a closed tab leaves no stale entry behind.
-  const detachTimer = detachTimers.get(tabId);
-  if (detachTimer) {
-    clearTimeout(detachTimer);
-    detachTimers.delete(tabId);
-  }
+  cancelDetachTimer(tabId);
   attached.delete(tabId);
   if (visible) send({ type: "tab_closed", tabId });
   if (visible) reportHeld();
@@ -3701,16 +3611,7 @@ chrome.tabs.onCreated.addListener((tab) => {
     void engineTabCreated(tab);
     return;
   }
-  send({
-    type: "tab_created",
-    tab: {
-      id: tab.id,
-      url: tab.url ?? "",
-      title: tab.title ?? "",
-      windowId: tab.windowId,
-      active: !!tab.active,
-    },
-  });
+  send({ type: "tab_created", tab: tabInfoOf(tab) });
   // Popup net (invariant: no focus theft, even page-initiated): a leased tab's
   // trusted click / window.open can spawn a `_blank` tab that arrives ACTIVE —
   // stealing the user's focus as a side effect of agent input. The extension
@@ -3745,13 +3646,7 @@ chrome.tabs.onCreated.addListener((tab) => {
   send({
     type: "popup_opened",
     openerTabId: tab.openerTabId,
-    tab: {
-      id: tab.id,
-      url: tab.url ?? "",
-      title: tab.title ?? "",
-      windowId: tab.windowId,
-      active: !!tab.active,
-    },
+    tab: tabInfoOf(tab),
   });
 });
 // Engine role: a new tab is reported only once the host has made it
@@ -3811,16 +3706,7 @@ chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   }
   if (info.status !== "complete" && !info.url && !info.title) return;
   if (!guard.tabAllowed(tabId)) return;
-  send({
-    type: "tab_updated",
-    tab: {
-      id: tab.id,
-      url: tab.url ?? "",
-      title: tab.title ?? "",
-      windowId: tab.windowId,
-      active: !!tab.active,
-    },
-  });
+  send({ type: "tab_updated", tab: tabInfoOf(tab) });
 });
 
 async function emitInitialTabs() {
@@ -3828,16 +3714,7 @@ async function emitInitialTabs() {
   // each claimable page once the set is known.
   const tabs = (await chrome.tabs.query({})).filter((t) => guard.tabAllowed(t.id));
   for (const t of tabs) {
-    send({
-      type: "tab_updated",
-      tab: {
-        id: t.id,
-        url: t.url ?? "",
-        title: t.title ?? "",
-        windowId: t.windowId,
-        active: !!t.active,
-      },
-    });
+    send({ type: "tab_updated", tab: tabInfoOf(t) });
   }
 }
 
