@@ -280,7 +280,7 @@ export async function replaySnapshot(ctx: ToolContext): Promise<unknown> {
     // runUnifiedCapture derives it from save_to_path (false → JPEG).
     return await runUnifiedCapture(ctx, tabId, {
       detail: params.detail,
-      limit: params.limit,
+      maxChars: params.maxChars,
       viewportOnly: params.viewportOnly,
       screenshot: params.screenshot,
       quality: params.quality,

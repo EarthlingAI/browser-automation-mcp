@@ -54,6 +54,7 @@ function makePage() {
       shadowRoot: null,
       parentElement: null,
       children: [],
+      childNodes: [],
       childElementCount: 0,
       textContent: "",
       ownerDocument: doc,
@@ -111,7 +112,7 @@ function makePage() {
   const B = field("B");
   const C = field("C");
   body = make("BODY", "body");
-  body.children = [A, B, C];
+  body.children = body.childNodes = [A, B, C];
   body.childElementCount = 3;
   doc.body = body;
   doc.activeElement = body;

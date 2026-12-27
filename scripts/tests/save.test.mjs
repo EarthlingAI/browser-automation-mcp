@@ -195,7 +195,7 @@ test("runUnifiedCapture: save_to_path:true writes the file and reports savedTo",
       // save_to_path:true → auto-name with .jpg → format jpeg.
       const out = await runUnifiedCapture(ctx, 7, {
         detail: "standard",
-        limit: 500,
+        maxChars: 25_000,
         viewportOnly: true,
         screenshot: "annotated",
         quality: 70,
@@ -247,7 +247,7 @@ test("runUnifiedCapture: explicit '.png' path → image format follows extension
       ctx.session.lastLeasedTab = 11;
       const out = await runUnifiedCapture(ctx, 11, {
         detail: "standard",
-        limit: 500,
+        maxChars: 25_000,
         viewportOnly: true,
         screenshot: "annotated",
         quality: 70,
@@ -283,7 +283,7 @@ test("runUnifiedCapture: save_to_path with traversal segment surfaces saveError,
   ctx.session.lastLeasedTab = 1;
   const out = await runUnifiedCapture(ctx, 1, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 70,
@@ -315,7 +315,7 @@ test("runUnifiedCapture: unsupported save extension surfaces saveError, image st
   ctx.session.lastLeasedTab = 1;
   const out = await runUnifiedCapture(ctx, 1, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 70,
@@ -387,10 +387,10 @@ test("saveTreeToPathSchema: coerces stringified booleans, gates extension at sch
   for (const ext of TREE_EXTS) assert.ok([".txt", ".md"].includes(ext));
 });
 
-test("runUnifiedCapture: save_tree_to_path writes the UNCAPPED outline; refs merge into refRegistry only", async () => {
+test("runUnifiedCapture: save_tree_to_path writes the UNCAPPED outline", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ba-tree-"));
   await withEnvAsync({ BROWSER_AUTOMATION_MCP_OUTPUTS_DIR: dir }, async () => {
-    // 30 buttons; inline limit 5 caps the outline, but the offload must carry all 30.
+    // 30 buttons; maxChars 200 cuts the outline, but the offload must carry all 30.
     const tree = {
       nodeId: "root",
       role: "WebArea",
@@ -421,7 +421,7 @@ test("runUnifiedCapture: save_tree_to_path writes the UNCAPPED outline; refs mer
     ctx.session.lastLeasedTab = 3;
     const out = await runUnifiedCapture(ctx, 3, {
       detail: "standard",
-      limit: 5,
+      maxChars: 200,
       viewportOnly: false,
       screenshot: "off",
       quality: 70,
@@ -430,17 +430,15 @@ test("runUnifiedCapture: save_tree_to_path writes the UNCAPPED outline; refs mer
       withTree: true,
     });
     // Inline outline is capped…
-    assert.ok(out.payload.meta.truncated, "inline outline must be capped at limit 5");
+    assert.ok(out.payload.meta.truncated, "inline outline must be cut at maxChars");
     assert.ok(!out.payload.tree.includes('"Btn 29"'), "capped outline must not include the tail");
     // …the offloaded file is not.
     assert.ok(out.payload.treeSavedTo, "treeSavedTo missing");
     const fileText = fs.readFileSync(out.payload.treeSavedTo, "utf8");
     assert.match(fileText, /Btn 29/, "offloaded outline must be uncapped");
-    // Ref merge: file-only refs resolve via refRegistry but are NOT "current".
-    assert.ok(ctx.session.refRegistry.has("30"), "file-sourced ref must be in refRegistry");
-    assert.ok(!ctx.session.lastSnapshotRefs.has("30"), "file-sourced ref must NOT be in lastSnapshotRefs");
-    // The inline snapshot's own refs are in both.
-    assert.ok(ctx.session.lastSnapshotRefs.has("1"));
+    // A ref is actable wherever on the page it is, shown or not.
+    assert.ok(ctx.session.refRegistry.has("30"));
+    assert.ok(ctx.session.lastSnapshotRefs.has("30"));
   });
 });
 
@@ -469,7 +467,7 @@ test("runUnifiedCapture: tree-offload write failure is non-fatal (treeSaveError)
   ctx.session.lastLeasedTab = 3;
   const out = await runUnifiedCapture(ctx, 3, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "off",
     quality: 70,

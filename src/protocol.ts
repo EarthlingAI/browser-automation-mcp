@@ -376,7 +376,6 @@ export type ExtCommand =
       withTree: boolean;
       withScreenshot: boolean;
       viewportOnly?: boolean;
-      limit?: number;
       format?: "png" | "jpeg";
       quality?: number;
       maxWidth?: number;

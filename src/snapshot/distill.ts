@@ -1,12 +1,13 @@
 /**
  * Lossless distillation of a pruned accessibility tree — structural
  * compression that removes REDUNDANCY, never information. Runs as the pruner's
- * exit phase (prune.ts Pass 3), before the cap ladder, so every node the
- * ladder counts is already as compact as it can honestly be.
+ * exit phase (prune.ts Pass 3), before the character budget, so every node
+ * it counts is already as compact as it can honestly be.
  *
  * Five rules, applied bottom-up (children first) at each node:
  *   1. Merge runs of adjacent leaf text children into one text node (names
- *      space-joined; the merged node carries the FIRST fragment's ref).
+ *      space-joined; the merged node carries the FIRST fragment's ref). Text
+ *      of different blocks stays apart: those are separate paragraphs.
  *   2. Drop a leaf text child whose name equals the parent's name — the parent
  *      line already says it.
  *   3. Drop decorative images: nameless, childless image nodes. Likewise
@@ -181,7 +182,12 @@ function mergeAdjacentText(children: PrunedNode[]): PrunedNode[] {
   const out: PrunedNode[] = [];
   for (const child of children) {
     const prev = out[out.length - 1];
-    if (prev && isPlainTextLeaf(prev) && isPlainTextLeaf(child)) {
+    if (
+      prev &&
+      isPlainTextLeaf(prev) &&
+      isPlainTextLeaf(child) &&
+      prev.block === child.block
+    ) {
       const a = prev.name?.trim() ?? "";
       const b = child.name?.trim() ?? "";
       const merged = [a, b].filter(Boolean).join(" ");

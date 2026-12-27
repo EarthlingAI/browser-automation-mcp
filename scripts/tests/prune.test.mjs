@@ -1,6 +1,6 @@
 // Pure-function tests for the deterministic snapshot pruner: facts-only
-// keep-rules, document order, the loud cap ladder (viewport fallback → prefix
-// cut), and flag passthrough. Run via `npm test` from the package root.
+// keep-rules, document order, prose joining, viewport filtering, and flag
+// passthrough. How much of the tree is shown is window.test.mjs's subject. Run via `npm test` from the package root.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -91,7 +91,7 @@ test("cookie banner collapses to a single placeholder", () => {
     name: "Page",
     children: [banner, article],
   });
-  const out = prune(root, { limit: 100, viewportOnly: false });
+  const out = prune(root, { viewportOnly: false });
   const flat = flatten(out);
   // None of the original cookie-banner buttons should make it through.
   for (let i = 0; i < 20; i++) {
@@ -131,7 +131,7 @@ test("aria-hidden subtrees are pruned", () => {
     name: "Page",
     children: [hidden, visible],
   });
-  const out = prune(root, { limit: 50, viewportOnly: false });
+  const out = prune(root, { viewportOnly: false });
   assert.equal(findByRef(out, "h-btn"), null, "aria-hidden child leaked through");
   assert.ok(findByRef(out, "v"), "visible button missing");
 });
@@ -172,9 +172,9 @@ test("named container/landmark is kept (widening) but unnamed structure is not",
   assert.ok(findByRef(out, "c2"), "interactive child of unnamed wrapper lost");
 });
 
-test("within budget, every fact-bearing node is kept — nothing is dropped", () => {
+test("every fact-bearing node is kept — nothing is dropped", () => {
   // 40 named buttons of wildly varying size, all in viewport, well under the
-  // default limit. There is no ranking: everything fact-bearing survives.
+  // default. There is no ranking: everything fact-bearing survives.
   const children = Array.from({ length: 40 }, (_, i) =>
     node({
       nodeId: `b-${i}`,
@@ -185,13 +185,9 @@ test("within budget, every fact-bearing node is kept — nothing is dropped", ()
     }),
   );
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children });
-  const out = prune(root); // default limit 1500 → all within budget
+  const out = prune(root);
   for (let i = 0; i < 40; i++)
     assert.ok(findByRef(out, `b-${i}`), `b-${i} dropped within budget`);
-  // Nothing capped → no recovery notice, no cap-ladder meta.
-  assert.equal(out.meta?.notice, undefined, "notice set when nothing was capped");
-  assert.equal(out.meta?.viewport_fallback, undefined);
-  assert.equal(out.meta?.truncated, undefined);
 });
 
 // ── Document order ───────────────────────────────────────────────────────────
@@ -224,32 +220,11 @@ test("output is in document order — a tiny first sibling stays ahead of a huge
   assert.deepEqual(order, ["small", "big"], "children must appear in document order");
 });
 
-test("prefix cut keeps the document-order head, not a salience selection", () => {
-  // 10 buttons in document order; limit 4 (root + first 3 buttons). The kept
-  // set must be exactly the preorder prefix.
-  const children = Array.from({ length: 10 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      rect: { x: 100, y: 100 + i * 20, w: 100 + (9 - i) * 50, h: 18 },
-    }),
-  );
-  const root = node({ nodeId: "r", role: "WebArea", name: "Page", children });
-  const out = prune(root, { limit: 4 });
-  const refs = flatten(out).map((n) => n.ref);
-  assert.deepEqual(refs, ["r", "b-0", "b-1", "b-2"], "prefix cut must keep the document-order head");
-  assert.equal(out.meta?.truncated?.shown, 4);
-  assert.equal(out.meta?.truncated?.total, 11);
-  assert.equal(out.meta?.truncated?.first_omitted_ref, "b-3");
-});
-
 // ── Viewport handling ────────────────────────────────────────────────────────
 
 test("viewportOnly default false: nodes below the fold are included", () => {
   // 30 buttons, half above the fold, half below. The pruner spans the whole
-  // page (capped at the default limit:1500).
+  // page.
   const children = Array.from({ length: 30 }, (_, i) =>
     node({
       nodeId: `b-${i}`,
@@ -273,8 +248,6 @@ test("viewportOnly default false: nodes below the fold are included", () => {
   assert.ok(findByRef(out, "b-25"), "below-fold button missing when viewportOnly defaults to false");
   // Meta surfaces total_candidates always (30 buttons + the named WebArea root).
   assert.equal(out.meta?.total_candidates, 31);
-  // No fallback at this size (31 is under the limit).
-  assert.equal(out.meta?.viewport_fallback, undefined);
 });
 
 test("viewportOnly:true filters out non-viewport nodes", () => {
@@ -302,8 +275,6 @@ test("viewportOnly:true filters out non-viewport nodes", () => {
   // total_candidates still reflects the FULL page count (pre-filter) — 30
   // buttons + the named WebArea root that survives the keep filter.
   assert.equal(out.meta?.total_candidates, 31);
-  // Explicit viewportOnly:true → no viewport_fallback surfaced (caller asked).
-  assert.equal(out.meta?.viewport_fallback, undefined);
 });
 
 test("viewport filter always keeps the document root, even when scrolled out", () => {
@@ -337,159 +308,6 @@ test("viewport filter always keeps the document root, even when scrolled out", (
     assert.equal(findByRef(out, `b-${i}`), null, `off-viewport b-${i} leaked`);
 });
 
-test("explicit viewportOnly:true never surfaces viewport_fallback, even over-limit", () => {
-  // Same shape as the auto-fallback test but the caller asked explicitly.
-  const children = Array.from({ length: 50 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      inViewport: i < 25,
-      rect: { x: 100, y: 100 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  const root = node({
-    nodeId: "r",
-    role: "WebArea",
-    name: "Page",
-    children,
-  });
-  const out = prune(root, { limit: 10, viewportOnly: true });
-  // viewport_fallback only fires on auto-engagement — explicit request is
-  // already the desired state and doesn't need surfacing.
-  assert.equal(out.meta?.viewport_fallback, undefined);
-  // total_candidates still surfaces the full-page count (50 + named root).
-  assert.equal(out.meta?.total_candidates, 51);
-  // The in-viewport subset (26) still exceeds limit:10 → prefix cut applies.
-  assert.equal(out.meta?.truncated?.shown, 10);
-  assert.equal(out.meta?.truncated?.total, 26);
-});
-
-// ── Cap ladder ───────────────────────────────────────────────────────────────
-
-test("viewport fallback engages when the distilled tree exceeds limit", () => {
-  // 50 candidates, half inside viewport. limit=30 → 51 > 30 triggers the
-  // fallback; the in-viewport subset (26) fits → no prefix cut.
-  const children = Array.from({ length: 50 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      inViewport: i < 25,
-      rect: { x: 100, y: 100 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  const root = node({
-    nodeId: "r",
-    role: "WebArea",
-    name: "Page",
-    children,
-  });
-  const out = prune(root, { limit: 30 });
-  // 50 buttons + the named WebArea root.
-  assert.equal(out.meta?.total_candidates, 51);
-  assert.ok(out.meta?.viewport_fallback, "viewport_fallback meta missing");
-  assert.equal(out.meta.viewport_fallback.active, true);
-  assert.equal(out.meta.viewport_fallback.reason, "page_too_large");
-  assert.equal(out.meta.viewport_fallback.threshold, 30);
-  assert.equal(out.meta.viewport_fallback.total_candidates, 51);
-  // In-viewport subset fits within limit → no prefix cut.
-  assert.equal(out.meta?.truncated, undefined);
-  // Off-viewport nodes should be dropped post-fallback.
-  for (let i = 25; i < 50; i++) {
-    assert.equal(findByRef(out, `b-${i}`), null, `viewport fallback failed to drop off-viewport b-${i}`);
-  }
-  // In-viewport nodes all present.
-  for (let i = 0; i < 25; i++) {
-    assert.ok(findByRef(out, `b-${i}`), `in-viewport b-${i} missing after fallback`);
-  }
-  assert.ok(out.meta?.notice, "fallback must be loud");
-});
-
-test("viewport fallback then prefix cut when even the viewport subset overflows", () => {
-  const children = Array.from({ length: 50 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      inViewport: i < 25,
-      rect: { x: 100, y: 100 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  const root = node({ nodeId: "r", role: "WebArea", name: "Page", children });
-  const out = prune(root, { limit: 10 });
-  assert.ok(out.meta?.viewport_fallback, "fallback engages first");
-  assert.ok(out.meta?.truncated, "prefix cut applies after fallback");
-  // truncated.total is the count of the tree that was cut (viewport subset:
-  // 25 in-viewport buttons + the in-viewport root = 26), not the full page.
-  assert.equal(out.meta.truncated.total, 26);
-  assert.equal(out.meta.truncated.shown, 10);
-  assert.equal(flatten(out).filter((n) => n.ref !== undefined).length, 10);
-});
-
-test("over-budget prefix cut is loud: meta.truncated + first-omitted ref + recovery levers", () => {
-  // 18 in-viewport buttons, tight limit:10 — everything is in the viewport so
-  // the fallback is a no-op and is skipped; this is a pure prefix cut.
-  const children = Array.from({ length: 18 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      inViewport: true,
-      rect: { x: 100, y: 100 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  const root = node({ nodeId: "r", role: "WebArea", name: "Page", children });
-  const out = prune(root, { limit: 10 });
-  // 18 buttons + the named WebArea root = 19 candidates; capped to 10.
-  assert.equal(out.meta?.total_candidates, 19);
-  assert.equal(flatten(out).filter((n) => n.ref !== undefined).length, 10);
-  // A no-op viewport pass must not claim it scoped anything.
-  assert.equal(out.meta?.viewport_fallback, undefined, "no-op viewport fallback must not surface");
-  assert.equal(out.meta?.truncated?.shown, 10);
-  assert.equal(out.meta?.truncated?.total, 19);
-  assert.equal(out.meta?.truncated?.first_omitted_ref, "b-9");
-  // Loud + actionable: names the cut point and every recovery lever.
-  assert.ok(out.meta?.notice, "no recovery notice on an over-budget cap");
-  assert.match(out.meta.notice, /first omitted/i);
-  assert.match(out.meta.notice, /limit/i);
-  assert.match(out.meta.notice, /scope/);
-  assert.match(out.meta.notice, /save_tree_to_path/);
-  assert.match(out.meta.notice, /viewportOnly/);
-});
-
-test("empty in-viewport subset skips the fallback and prefix-cuts the full tree", () => {
-  // Everything scrolled out of the viewport: the fallback would return an
-  // empty snapshot, so the ladder skips it and cuts the full tree instead.
-  const children = Array.from({ length: 20 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 2,
-      inViewport: false,
-      rect: { x: 100, y: 2000 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  const root = node({
-    nodeId: "r",
-    role: "WebArea",
-    name: "Page",
-    inViewport: false,
-    children,
-  });
-  const out = prune(root, { limit: 5 });
-  assert.equal(out.meta?.viewport_fallback, undefined, "empty viewport subset must not engage the fallback");
-  assert.equal(out.meta?.truncated?.shown, 5);
-  assert.equal(out.meta?.truncated?.total, 21);
-  assert.match(out.meta?.notice ?? "", /viewport/i, "notice must say why the fallback was skipped");
-  assert.ok(findByRef(out, "b-0"), "prefix of the FULL tree must be returned");
-});
-
 // ── Table-aware rendering ────────────────────────────────────────────────────
 
 const cell = (nodeId, name, extra = {}) =>
@@ -509,7 +327,7 @@ test("row of simple cells collapses to values — rowheader included, empty cell
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const out = prune(root, { limit: 100 });
+  const out = prune(root);
   const pRow = findByRef(out, "row1");
   assert.ok(pRow, "row missing");
   assert.deepEqual(pRow.values, ["China", "1,412,000,000", "", "17.5%"]);
@@ -550,7 +368,7 @@ test("header row collapses too (positional column association), but a sort butto
     children: [plainHeader, sortableHeader],
   });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const out = prune(root, { limit: 100 });
+  const out = prune(root);
   assert.deepEqual(findByRef(out, "hrow").values, ["Country", "Population"]);
   const sortable = findByRef(out, "srow");
   assert.equal(sortable.values, undefined, "row with an interactive cell must stay expanded");
@@ -575,7 +393,7 @@ test("a cell containing a link keeps the row expanded (refs stay targetable)", (
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const out = prune(root, { limit: 100 });
+  const out = prune(root);
   const pRow = findByRef(out, "row1");
   assert.equal(pRow.values, undefined, "link-bearing row must stay expanded");
   assert.ok(findByRef(out, "lnk"), "link inside the cell must survive with a ref");
@@ -592,31 +410,28 @@ test("a row that IS the pruned root never collapses — scoping to a row recover
       cell("c1", "1,412,000,000", { depth: 1 }),
     ],
   });
-  const out = prune(row, { limit: 100 });
+  const out = prune(row);
   assert.equal(out.ref, "row1");
   assert.equal(out.values, undefined, "root row must not collapse");
   assert.ok(findByRef(out, "rh"), "rowheader ref must be recoverable");
   assert.ok(findByRef(out, "c1"), "cell ref must be recoverable");
 });
 
-test("rowsShown annotates a table whose rows were cut by the ladder", () => {
+test("rowsShown annotates a table whose rows the viewport left out", () => {
   const rows = Array.from({ length: 20 }, (_, i) =>
     node({
       nodeId: `row-${i}`,
       role: "row",
       depth: 2,
+      inViewport: i < 6,
       children: [cell(`a-${i}`, `Name ${i}`), cell(`b-${i}`, `${i * 100}`)],
     }),
   );
   const table = node({ nodeId: "t", role: "table", depth: 1, children: rows });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  // Collapsed tree = root + table + 20 rows = 22 nodes; limit 8 → prefix cut
-  // keeps root, table, and the first 6 rows.
-  const out = prune(root, { limit: 8 });
-  assert.ok(out.meta?.truncated, "ladder must have cut");
+  const out = prune(root, { viewportOnly: true });
   const pTable = findByRef(out, "t");
   assert.deepEqual(pTable.rowsShown, { shown: 6, total: 20 });
-  // Kept rows are the document-order head.
   assert.ok(findByRef(out, "row-0") && findByRef(out, "row-5"));
   assert.equal(findByRef(out, "row-6"), null);
 });
@@ -631,7 +446,7 @@ test("a collapsed row's textContent-mashed name is dropped (values already carry
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const pRow = findByRef(prune(root, { limit: 100 }), "row1");
+  const pRow = findByRef(prune(root), "row1");
   assert.deepEqual(pRow.values, ["China", "1,412,000,000"]);
   assert.equal(pRow.name, undefined, "restated name must be dropped");
 });
@@ -646,7 +461,7 @@ test("a collapsed row's AUTHORED label survives (says something the cells don't)
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const pRow = findByRef(prune(root, { limit: 100 }), "row1");
+  const pRow = findByRef(prune(root), "row1");
   assert.equal(pRow.name, "Most populous country");
   assert.deepEqual(pRow.values, ["China", "1,412,000,000"]);
 });
@@ -662,7 +477,7 @@ test("an uncut table gets no rowsShown annotation", () => {
   );
   const table = node({ nodeId: "t", role: "table", depth: 1, children: rows });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const out = prune(root, { limit: 100 });
+  const out = prune(root);
   assert.equal(findByRef(out, "t").rowsShown, undefined);
 });
 
@@ -679,7 +494,7 @@ test("an AUTHORED label containing cell values as substrings survives (short num
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const pRow = findByRef(prune(root, { limit: 100 }), "row1");
+  const pRow = findByRef(prune(root), "row1");
   assert.equal(pRow.name, "2010 Olympics medal results", "authored label must survive");
   assert.deepEqual(pRow.values, ["1", "0", "2"]);
 });
@@ -694,7 +509,7 @@ test("a whitespace-separated textContent mash is still dropped (stripped equalit
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [row] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const pRow = findByRef(prune(root, { limit: 100 }), "row1");
+  const pRow = findByRef(prune(root), "row1");
   assert.equal(pRow.name, undefined, "whitespace-variant mash must still drop");
 });
 
@@ -705,6 +520,7 @@ test("rowsShown counts THIS table's rows only — a nested table is not double-c
       nodeId: `in-${i}`,
       role: "row",
       depth: 5,
+      inViewport: i < 4,
       children: [node({ nodeId: `ic-${i}`, role: "cell", name: `v${i}`, depth: 6 })],
     }),
   );
@@ -724,18 +540,10 @@ test("rowsShown counts THIS table's rows only — a nested table is not double-c
     ],
   });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [outer] });
-  // Cut low enough to drop inner rows; the OUTER total must stay 2, not 12.
-  const out = prune(root, { limit: 9 });
-  assert.ok(out.meta?.truncated, "ladder must have cut");
-  const pOuter = findByRef(out, "outer");
-  assert.ok(
-    !pOuter.rowsShown || pOuter.rowsShown.total === 2,
-    `outer table must not count nested-table rows (got ${JSON.stringify(pOuter.rowsShown)})`,
-  );
-  const pInner = findByRef(out, "inner");
-  if (pInner?.rowsShown) {
-    assert.equal(pInner.rowsShown.total, 10, "inner table counts its own rows");
-  }
+  const out = prune(root, { viewportOnly: true });
+  // Every one of the outer table's own rows is shown, so it carries no note.
+  assert.equal(findByRef(out, "outer").rowsShown, undefined);
+  assert.deepEqual(findByRef(out, "inner").rowsShown, { shown: 4, total: 10 });
 });
 
 test("an expanded header row's EMPTY cell survives when the table has collapsed rows (values alignment)", () => {
@@ -771,7 +579,7 @@ test("an expanded header row's EMPTY cell survives when the table has collapsed 
   });
   const table = node({ nodeId: "t", role: "table", depth: 1, children: [header, dataRow] });
   const root = node({ nodeId: "r", role: "WebArea", name: "Page", children: [table] });
-  const out = prune(root, { limit: 100 });
+  const out = prune(root);
   assert.deepEqual(findByRef(out, "drow").values, ["r1", "Alice", "30"]);
   const pHeader = findByRef(out, "hrow");
   assert.equal(pHeader.values, undefined, "sort button keeps the header expanded");
@@ -791,7 +599,7 @@ test("occluded passes through to the pruned node (fact, not a penalty)", () => {
       node({ nodeId: "ghost", role: "button", name: "Next", occluded: true }),
     ],
   });
-  const out = prune(root, { limit: 50 });
+  const out = prune(root);
   // Both survive — occlusion is reported, never used to drop or reorder.
   assert.equal(findByRef(out, "live").occluded, undefined);
   assert.equal(findByRef(out, "ghost").occluded, true);
@@ -820,85 +628,9 @@ test("occlusion never changes inclusion or position — same ref set/order with 
         }),
       ),
     });
-  const plain = flatten(prune(build(false), { limit: 100 })).map((n) => n.ref);
-  const withOcc = flatten(prune(build(true), { limit: 100 })).map((n) => n.ref);
+  const plain = flatten(prune(build(false))).map((n) => n.ref);
+  const withOcc = flatten(prune(build(true))).map((n) => n.ref);
   assert.deepEqual(withOcc, plain, "occlusion must not add, remove, or reorder any node");
-});
-
-// ── Cap-ladder determinism & viewport-gate guard (contract clause 4) ─────────
-
-test("cap ladder is a pure function — identical inputs yield byte-identical output", () => {
-  // Contract clause 4: which nodes survive is a pure function of (tree, limit,
-  // viewport) — no scores, no tie-breaking heuristics, no run-to-run variation.
-  // Pruning the same tree twice must produce structurally identical trees AND
-  // identical cap-ladder meta.
-  const makeTree = () =>
-    node({
-      nodeId: "r",
-      role: "WebArea",
-      name: "Page",
-      children: Array.from({ length: 40 }, (_, i) =>
-        node({
-          nodeId: `b-${i}`,
-          role: "button",
-          name: `Btn ${i}`,
-          depth: 1,
-          inViewport: i < 20,
-          rect: { x: 100, y: 100 + i * 20, w: 100 + (i % 7) * 40, h: 18 },
-        }),
-      ),
-    });
-  const a = prune(makeTree(), { limit: 15 });
-  const b = prune(makeTree(), { limit: 15 });
-  assert.deepEqual(
-    flatten(a).map((n) => n.ref),
-    flatten(b).map((n) => n.ref),
-    "kept ref set/order must be deterministic across identical runs",
-  );
-  assert.deepEqual(a.meta?.truncated, b.meta?.truncated, "truncated meta must be deterministic");
-  assert.deepEqual(
-    a.meta?.viewport_fallback,
-    b.meta?.viewport_fallback,
-    "viewport_fallback meta must be deterministic",
-  );
-  assert.equal(a.meta?.notice, b.meta?.notice, "recovery notice must be deterministic");
-});
-
-test("viewport retry is declined when the in-viewport subset is only the bare document root", () => {
-  // Contract clause 4(a): the viewport retry engages only if it leaves MORE than
-  // the bare document root. Here every real node is scrolled out of view, so the
-  // viewport subset would collapse to just the root — a useless snapshot. The
-  // ladder must decline the fallback and prefix-cut the FULL tree instead, so
-  // the agent still sees the document-order head rather than an empty page.
-  const children = Array.from({ length: 20 }, (_, i) =>
-    node({
-      nodeId: `b-${i}`,
-      role: "button",
-      name: `Btn ${i}`,
-      depth: 1,
-      inViewport: false, // all below/above the fold
-      rect: { x: 100, y: 3000 + i * 20, w: 100, h: 18 },
-    }),
-  );
-  // The root itself IS in the viewport (page top visible) — so the viewport
-  // subset is non-empty, but contains ONLY the root.
-  const root = node({
-    nodeId: "r",
-    role: "WebArea",
-    name: "Page",
-    inViewport: true,
-    children,
-  });
-  const out = prune(root, { limit: 5 });
-  assert.equal(
-    out.meta?.viewport_fallback,
-    undefined,
-    "root-only viewport subset must not engage the fallback",
-  );
-  assert.ok(out.meta?.truncated, "the ladder must fall through to a prefix cut of the full tree");
-  // A prefix cut of the FULL tree surfaces real content, not just the root.
-  assert.ok(findByRef(out, "b-0"), "prefix of the FULL tree must include document-order content");
-  assert.equal(out.meta.truncated.total, 21, "cut total is the full tree (root + 20), not the viewport subset");
 });
 
 test("cross-origin frame leaf passes crossOrigin + frameUrl through to the pruned tree", () => {
@@ -916,7 +648,7 @@ test("cross-origin frame leaf passes crossOrigin + frameUrl through to the prune
       }),
     ],
   });
-  const out = prune(root, { limit: 50 });
+  const out = prune(root);
   const leaf = findByRef(out, "f");
   assert.ok(leaf, "named cross-origin leaf is kept");
   assert.equal(leaf.crossOrigin, true);
@@ -943,11 +675,64 @@ test("descended cross-origin frame (Phase 4b) passes frameDescended + frameUrl t
       }),
     ],
   });
-  const out = prune(root, { limit: 50 });
+  const out = prune(root);
   const leaf = findByRef(out, "f");
   assert.ok(leaf, "descended cross-origin frame is kept");
   assert.equal(leaf.frameDescended, true);
   assert.equal(leaf.crossOrigin, undefined, "crossOrigin must not leak onto a descended frame");
   assert.equal(leaf.frameUrl, "https://cc.sans.org/dispatch");
   assert.ok(findByRef(out, "f1:7"), "spliced fN: child survives the prune");
+});
+
+// ── Text nodes ───────────────────────────────────────────────────────────────
+
+const text = (nodeId, name, block) => ({
+  ...node({ nodeId, role: "text", name, depth: 2 }),
+  rect: undefined,
+  block,
+});
+
+test("prose split by inline markup is one text node under its first ref", () => {
+  const p = node({ nodeId: "p", role: "paragraph", depth: 1, children: [
+    text("t1", "The war was the ", "p"),
+    node({ nodeId: "b", depth: 2, children: [text("t2", "deadliest", "p")] }),
+    text("t3", " conflict.", "p"),
+  ] });
+  const out = prune(node({ nodeId: "r", role: "WebArea", name: "Page", children: [p] }));
+  assert.equal(findByRef(out, "t1").name, "The war was the deadliest conflict.");
+  assert.equal(findByRef(out, "t2"), null);
+  assert.equal(findByRef(out, "t3"), null);
+});
+
+test("a link inside prose stays a node of its own, in reading order", () => {
+  const p = node({ nodeId: "p", role: "paragraph", depth: 1, children: [
+    text("t1", "See ", "p"),
+    node({ nodeId: "a", role: "link", name: "the docs", depth: 2 }),
+    text("t2", " first.", "p"),
+  ] });
+  const out = prune(node({ nodeId: "r", role: "WebArea", name: "Page", children: [p] }));
+  assert.deepEqual(
+    flatten(out).filter((n) => ["t1", "a", "t2"].includes(n.ref)).map((n) => n.name),
+    ["See", "the docs", "first."],
+  );
+});
+
+test("text of different blocks stays apart", () => {
+  const out = prune(node({ nodeId: "r", role: "WebArea", name: "Page", children: [
+    node({ nodeId: "d1", depth: 1, children: [text("t1", "One.", "d1")] }),
+    node({ nodeId: "d2", depth: 1, children: [text("t2", "Two.", "d2")] }),
+  ] }));
+  assert.equal(findByRef(out, "t1").name, "One.");
+  assert.equal(findByRef(out, "t2").name, "Two.");
+});
+
+test("a collapsed cell keeps the text its own name leaves out", () => {
+  const row = node({ nodeId: "row1", role: "row", depth: 2, children: [
+    cell("c1", undefined, { children: [text("t1", "4.5 million", "c1")] }),
+    cell("c2", "2024"),
+  ] });
+  const out = prune(node({ nodeId: "r", role: "WebArea", name: "Page", children: [
+    node({ nodeId: "t", role: "table", depth: 1, children: [row] }),
+  ] }));
+  assert.deepEqual(findByRef(out, "row1").values, ["4.5 million", "2024"]);
 });

@@ -4,7 +4,7 @@ import type { PrunedNode } from "../snapshot/prune";
 
 export interface SnapshotParams {
   detail: "standard" | "full";
-  limit: number;
+  maxChars: number;
   viewportOnly: boolean;
   // Round 10: tri-state — "off" | "annotated" | "raw". Replayed verbatim by
   // auto-snapshots so an agent that opted into "annotated" or "raw" keeps
@@ -17,21 +17,21 @@ export interface SnapshotParams {
   // Phase 4b: opt-in cross-origin OOPIF descent. Replayed by auto-snapshots so
   // an agent that opted in stays OOPIF-aware across actions until it flips off.
   includeCrossOriginFrames?: boolean;
-  // NO `scope` and NO `save_tree_to_path` here — both are structurally
-  // per-call-only (invariant #39): a scoped or tree-offloading auto-snapshot
-  // replay would silently narrow every subsequent action's view / fill the
-  // disk. runUnifiedCapture receives them per call.
+  // NO `scope`, `from`, `find` or `save_tree_to_path` here — all structurally
+  // per-call-only (invariant #39): replaying one would silently narrow every
+  // later action's view, or fill the disk.
 }
+
+/**
+ * How much outline one snapshot returns unless asked for more. Most pages fit
+ * whole; a longer one takes the same reading in parts, without one page filling
+ * the reader's context.
+ */
+export const DEFAULT_MAX_CHARS = 25_000;
 
 export const DEFAULT_SNAPSHOT_PARAMS: SnapshotParams = {
   detail: "standard",
-  // Keep in lockstep with browser_snapshot's schema default (observe.ts) — this
-  // is what an action's auto-snapshot replays before any explicit snapshot has
-  // set the session params.
-  limit: 1500,
-  // Round 7 default flip: viewportOnly is now false. The tree spans the WHOLE
-  // page in document order; when it exceeds `limit` the cap ladder retries
-  // viewport-scoped before the document-order prefix cut (invariant #41).
+  maxChars: DEFAULT_MAX_CHARS,
   viewportOnly: false,
   screenshot: "off",
   quality: 70,

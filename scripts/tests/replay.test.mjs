@@ -1,6 +1,6 @@
 // `replaySnapshot` — auto-snapshot pipeline. Mock-daemon test asserting that
 // the unified-capture orchestrator forwards every visual param the user
-// opted into (detail/limit/viewportOnly/screenshot/quality/maxWidth) AND
+// opted into (detail/maxChars/viewportOnly/screenshot/quality/maxWidth) AND
 // that save_to_path is hard-coded to false (saving is per-call, never a
 // session mode). Round 7: `format` is no longer a SnapshotParams field —
 // runUnifiedCapture derives it from save_to_path (false → JPEG).
@@ -53,7 +53,7 @@ const T2 = {
 };
 const STD_PARAMS = {
   detail: "standard",
-  limit: 1500,
+  maxChars: 25_000,
   viewportOnly: false,
   screenshot: "off",
   quality: 70,
@@ -116,7 +116,7 @@ test("replaySnapshot forwards all visual params and pins save_to_path:false", as
   });
   updateSnapshotParams(ctx.session, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 60,
@@ -140,7 +140,6 @@ test("replaySnapshot forwards all visual params and pins save_to_path:false", as
   assert.equal(hop1.command.quality, 60);
   assert.equal(hop1.command.maxWidth, 1280);
   assert.equal(hop1.command.viewportOnly, true);
-  assert.equal(hop1.command.limit, 500);
 
   // Hop 2 — annotate_image must include rects + cssViewport + the full constants object.
   const hop2 = calls[1];
@@ -170,7 +169,7 @@ test("replaySnapshot replays includeCrossOriginFrames onto the snapshot_capture 
   });
   updateSnapshotParams(ctx.session, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "off",
     quality: 70,
@@ -216,7 +215,7 @@ test("replaySnapshot never persists save_to_path — even after a save'd snapsho
   });
   updateSnapshotParams(ctx.session, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "off",
     quality: 70,
@@ -274,7 +273,7 @@ test("runUnifiedCapture skips annotation hop when there are no refs", async () =
   });
   const out = await runUnifiedCapture(ctx, 42, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 70,
@@ -312,7 +311,7 @@ test("replaySnapshot error path preserves structured fields (kind/recovery/hint/
   };
   updateSnapshotParams(ctx.session, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "off",
     quality: 70,
@@ -347,7 +346,7 @@ test("runUnifiedCapture: withTree:false + screenshot:\"raw\" → tree-less raw c
   // shape; the bridge trusts the format the extension actually used.
   const out = await runUnifiedCapture(ctx, 5, {
     detail: "standard",
-    limit: 0,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "raw",
     quality: 70,
@@ -380,7 +379,7 @@ test("runUnifiedCapture: screenshot:\"annotated\" + withTree:false → annotatio
   });
   const out = await runUnifiedCapture(ctx, 6, {
     detail: "standard",
-    limit: 0,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 70,

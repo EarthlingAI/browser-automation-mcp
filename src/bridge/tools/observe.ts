@@ -8,6 +8,7 @@ import {
   targetTab,
 } from "../registry";
 import { coerceToArray, coerceBoolean, tabIdSchema } from "./coerce";
+import { DEFAULT_MAX_CHARS } from "../session";
 import { runUnifiedCapture } from "./capture";
 import { saveToPathSchema, saveTreeToPathSchema } from "./save";
 
@@ -23,13 +24,15 @@ export function registerObserveTools(
       "Accessibility-tree snapshot of the leased tab, returned as an indented outline in `payload.tree`: " +
       "one line per node, two spaces per depth level — `- {role} \"{name}\" [ref=N]`. The [ref=N] number is " +
       "the stable id you pass to interaction tools. Inline state follows the name: [checked] / [selected] / " +
-      "[disabled] / [level=N], an input's current text as `= \"value\"`, and [occluded] (another layer covers " +
+      "[disabled] / [level=N], an input's current text as `= \"value\"` (a password as dots), and [occluded] (another layer covers " +
       "the element's centre — it's in the DOM but likely not what the user sees). A table serialises its rows " +
       "compactly: a collapsed row shows `values: \"a\", \"b\", …` with empty cells holding a \"\" slot so values " +
       "line up by column with the header row; a partially-shown table adds `(showing X of Y rows)` on its own " +
       "line. The snapshot spans the WHOLE page's semantic tree in DOCUMENT ORDER (landmarks, interactive " +
-      "controls, content, tables — plus same-origin iframes and open shadow DOM), losslessly compacted: nothing " +
-      "is ranked, scored, or silently dropped. Refs are stable and non-evicting — a ref keeps resolving while its " +
+      "controls, text, tables — plus same-origin iframes and open shadow DOM), and nothing is ranked or silently " +
+      "dropped: a longer page stops at `maxChars` with a NOTE giving the ref to continue `from`, and text cut " +
+      "for length ends `…\" (+N chars)`, readable in full with `scope`. To locate something on a long page use " +
+      "`find`. Refs are stable and non-evicting — a ref keeps resolving while its " +
       "element stays in the DOM even if a later snapshot omitted it; acting on a genuinely-removed ref returns an " +
       "error listing nearby refs. `screenshot` is tri-state: \"off\" (default, tree only), \"annotated\" (tree + a " +
       "native image block with each ref's number badged on the live page — vision-ready for planning the next " +
@@ -53,25 +56,39 @@ export function registerObserveTools(
           "standard (default) = the semantic tree — interactive/nav/data/table nodes plus every " +
             "named node; full = the entire a11y tree including unnamed structural wrappers.",
         ),
-      limit: z
+      maxChars: z
         .coerce.number()
         .int()
-        .min(1)
-        .max(5000)
-        .default(1500)
+        .min(2000)
+        .max(100_000)
+        .default(DEFAULT_MAX_CHARS)
         .describe(
-          "Max nodes returned. The tree is kept in document order and losslessly compacted; " +
-            "when it still exceeds this limit the snapshot first retries scoped to the viewport " +
-            "(meta.viewport_fallback), then cuts at the limit in document order (meta.truncated " +
-            "names the first omitted ref). Every reduction is loud — a NOTE line lists the exact " +
-            "recovery levers (raise limit / scope / viewportOnly / save_tree_to_path).",
+          "Longest outline to return, in characters. A longer page is shown from the top in document " +
+            "order up to this length, with a NOTE saying where it continues. Applies to the " +
+            "auto-snapshots that follow too.",
+        ),
+      from: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Read on from this ref instead of the top — the ref a NOTE gave, or any ref of this tab. " +
+            "Its ancestors are repeated for context. Per-call only.",
+        ),
+      find: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Return only the nodes whose text contains this (case-insensitive), each with its " +
+            "ancestors and nearest neighbours — the cheapest way to locate something on a long page. " +
+            "Searches the whole page, not just what fits. Per-call only.",
         ),
       viewportOnly: z
         .preprocess(coerceBoolean, z.boolean().default(false))
         .describe(
           "Restrict the snapshot to the visible viewport. Default false — the tree spans the whole " +
-            "page (auto-falling back to the viewport only when the page exceeds `limit`, surfaced as " +
-            "`meta.viewport_fallback`). Pass `true` to force viewport-only unconditionally.",
+            "page. Applies to the auto-snapshots that follow too.",
         ),
       screenshot: z
         .enum(["off", "annotated", "raw"])
@@ -113,8 +130,8 @@ export function registerObserveTools(
         .describe(
           "Snapshot only the subtree rooted at this ref (from a prior snapshot of the SAME tab) — " +
             "the drill-down lever when a page is too large or you only care about one region/table/row. " +
-            "limit and viewportOnly apply within the scope. Per-call only: never carried into " +
-            "auto-snapshots, and a scoped snapshot does not disturb the action-diff baseline. " +
+            "maxChars and viewportOnly apply within the scope, and text cut for length is shown in full. " +
+            "Per-call only: never carried into auto-snapshots, and a scoped snapshot does not disturb the action-diff baseline. " +
             "For an fN: ref inside a cross-origin frame, pass includeCrossOriginFrames:true on the same call.",
         ),
       save_to_path: saveToPathSchema,
@@ -132,7 +149,9 @@ export function registerObserveTools(
     handler: async ({
       tabId,
       detail,
-      limit,
+      maxChars,
+      from,
+      find,
       viewportOnly,
       screenshot,
       quality,
@@ -147,13 +166,13 @@ export function registerObserveTools(
         throw new Error(
           "no leased tab; call browser_switch_tab or browser_open_tab first",
         );
-      // Persist params for replaySnapshot's auto-snap pipeline. `scope` and
-      // `save_tree_to_path` are NEVER persisted (invariant #39), nor is
+      // Persist params for replaySnapshot's auto-snap pipeline. `scope`, `from`,
+      // `find` and `save_tree_to_path` are NEVER persisted (invariant #39), nor is
       // `save_to_path` (invariant #8) — scoping is a per-call drill-down and
       // saving a per-call opt-in, never session modes.
       updateSnapshotParams(ctx.session, {
         detail,
-        limit,
+        maxChars,
         viewportOnly,
         screenshot,
         quality,
@@ -162,12 +181,14 @@ export function registerObserveTools(
       });
       return runUnifiedCapture(ctx, target, {
         detail,
-        limit,
+        maxChars,
         viewportOnly,
         screenshot,
         quality,
         maxWidth,
         scope,
+        from,
+        find,
         save_to_path,
         save_tree_to_path,
         withTree: true,

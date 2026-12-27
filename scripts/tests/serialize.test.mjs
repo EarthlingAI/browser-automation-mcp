@@ -185,3 +185,26 @@ test("crossOrigin takes precedence over frameDescended if both are set (mutually
     '- iframe "https://cc.sans.org/dispatch" [ref=12] [cross-origin frame — not descended]',
   );
 });
+
+test("text over the field limit is cut outside its quotes, saying how much is missing", () => {
+  const out = serializeTree({ ref: "1", role: "text", name: "a".repeat(1200) });
+  assert.equal(out, `- text "${"a".repeat(1000)}…" (+200 chars) [ref=1]`);
+});
+
+test("a cut never splits a surrogate pair", () => {
+  const out = serializeTree({ ref: "1", role: "text", name: `${"a".repeat(9)}😀bc` }, 10);
+  assert.equal(out, `- text "${"a".repeat(9)}…" (+4 chars) [ref=1]`);
+});
+
+test("a long values list is bounded as a whole and says how many are left", () => {
+  const values = Array.from({ length: 5000 }, (_, i) => `v${i}`);
+  const out = serializeTree({ ref: "1", role: "row", values });
+  assert.ok(out.length < 2200);
+  const shown = out.match(/"v\d+"/g).length;
+  assert.ok(out.endsWith(`, … (+${5000 - shown} values)`));
+});
+
+test("an infinite field limit prints everything (the saved tree file)", () => {
+  const name = "a".repeat(50_000);
+  assert.ok(serializeTree({ ref: "1", role: "text", name }, Infinity).includes(name));
+});

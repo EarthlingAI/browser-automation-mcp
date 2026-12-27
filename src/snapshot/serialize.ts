@@ -16,14 +16,14 @@
  * nest the snapshot under `payload.snapshot`, and the image-bearing envelope's
  * capture-result duck-type requires an object payload — so the outline rides as
  * a single string field, `payload.tree`. Structured counts live in
- * `payload.meta`; a recovery `notice` (when the pruner capped/fell back) is
- * inlined as the first line of the outline so the agent can't miss it.
+ * `payload.meta`; anything left out is also said in a NOTE line above the outline.
  *
  * Node line grammar (deterministic field order, pinned by serialize.test.mjs):
  *   {indent}- {role}[ "{name}"][ [ref={ref}]][ = "{value}"]
  *     [ [checked] | [mixed]][ [selected]][ [disabled]][ [occluded]][ [level={n}]]
  *     [ values: "{v1}", "{v2}", …]
  * Names/values are whitespace-collapsed and have embedded double-quotes escaped.
+ * One cut for length ends `…" (+N chars)`; a cut `values:` list, `… (+N values)`.
  * The synthetic multi-root sentinel (ref "0") prints no [ref] tag — it mirrors
  * populateRefs, which never registers "0" as an actionable ref.
  */
@@ -36,22 +36,50 @@ export function quoted(s: string): string {
 }
 
 /**
+ * Longest name, value or text an outline prints before cutting it. Long enough
+ * for almost every paragraph, short enough that one field cannot be the outline.
+ */
+export const FIELD_CHARS = 1000;
+
+/**
+ * A quoted segment, cut at `max` characters. A cut one says how much is missing
+ * outside its quotes; a snapshot scoped to the node shows it in full.
+ */
+export function field(s: string, max = FIELD_CHARS): string {
+  const text = s.replace(/\s+/g, " ").trim();
+  if (text.length <= max) return `"${quoted(text)}"`;
+  // Never end on half a surrogate pair.
+  const end = /[\uD800-\uDBFF]/.test(text[max - 1]!) ? max - 1 : max;
+  return `"${quoted(text.slice(0, end))}…" (+${text.length - end} chars)`;
+}
+
+/** A row's or list's collapsed values, bounded as a whole as well as singly. */
+function valueList(values: string[], max: number): string {
+  const out: string[] = [];
+  let used = 0;
+  for (const v of values) {
+    if (used > max * 2) return `${out.join(", ")}, … (+${values.length - out.length} values)`;
+    const shown = field(v, max);
+    used += shown.length + 2; // its separator
+    out.push(shown);
+  }
+  return out.join(", ");
+}
+
+/**
  * Format a node's fields — everything that follows the list bullet: role, an
  * optional quoted name, an optional `[ref=N]`, an optional `= "value"`, the
  * state flags, and a collapsed `values:` list. The node-line grammar lives here
  * exactly once, shared by the full-tree serializer (serializeNode) and the diff
  * serializer (diff.ts's added/removed lines), so the two can never drift.
  */
-export function formatNodeFields(node: PrunedNode): string {
+export function formatNodeFields(node: PrunedNode, max = FIELD_CHARS): string {
   let s = node.role;
-  if (node.name !== undefined) {
-    const name = quoted(node.name);
-    if (name) s += ` "${name}"`;
-  }
+  if (node.name?.trim()) s += ` ${field(node.name, max)}`;
   // The synthetic root ("0") is a non-actionable wrapper — omit its ref so the
   // outline never advertises a handle populateRefs won't resolve.
   if (node.ref && node.ref !== "0") s += ` [ref=${node.ref}]`;
-  if (node.value !== undefined) s += ` = "${quoted(node.value)}"`;
+  if (node.value !== undefined) s += ` = ${field(node.value, max)}`;
   if (node.checked === true) s += " [checked]";
   else if (node.checked === "mixed") s += " [mixed]";
   if (node.selected) s += " [selected]";
@@ -59,9 +87,9 @@ export function formatNodeFields(node: PrunedNode): string {
   if (node.occluded) s += " [occluded]";
   if (node.level !== undefined) s += ` [level=${node.level}]`;
   if (node.values && node.values.length) {
-    s += ` values: ${node.values.map((v) => `"${quoted(v)}"`).join(", ")}`;
+    s += ` values: ${valueList(node.values, max)}`;
   }
-  // Partial table (cap ladder removed rows) — the count keeps it honest.
+  // Partial table (some rows not shown) — the count keeps it honest.
   if (node.rowsShown) {
     s += ` (showing ${node.rowsShown.shown} of ${node.rowsShown.total} rows)`;
   }
@@ -74,6 +102,9 @@ export function formatNodeFields(node: PrunedNode): string {
   return s;
 }
 
+/** Enough of a name to recognise a node whose text is given elsewhere. */
+export const LABEL_CHARS = 120;
+
 /**
  * Identity-only lead for a node: role, optional name, optional ref. Used by the
  * diff serializer's "changed" lines, where the value/flags carried by
@@ -81,18 +112,20 @@ export function formatNodeFields(node: PrunedNode): string {
  */
 export function formatNodeIdentity(node: PrunedNode): string {
   let s = node.role;
-  if (node.name !== undefined) {
-    const name = quoted(node.name);
-    if (name) s += ` "${name}"`;
-  }
+  if (node.name?.trim()) s += ` ${field(node.name, LABEL_CHARS)}`;
   if (node.ref && node.ref !== "0") s += ` [ref=${node.ref}]`;
   return s;
 }
 
-function serializeNode(node: PrunedNode, depth: number, out: string[]): void {
-  out.push(`${"  ".repeat(depth)}- ${formatNodeFields(node)}`);
+function serializeNode(
+  node: PrunedNode,
+  depth: number,
+  out: string[],
+  max: number,
+): void {
+  out.push(`${"  ".repeat(depth)}- ${formatNodeFields(node, max)}`);
   if (node.children) {
-    for (const child of node.children) serializeNode(child, depth + 1, out);
+    for (const child of node.children) serializeNode(child, depth + 1, out, max);
   }
 }
 
@@ -104,8 +137,8 @@ function serializeNode(node: PrunedNode, depth: number, out: string[]): void {
  * no `children` — the two are mutually exclusive). The serializer does not
  * defend against `null`/role-less nodes — `prune` is the only producer.
  */
-export function serializeTree(node: PrunedNode): string {
+export function serializeTree(node: PrunedNode, max = FIELD_CHARS): string {
   const out: string[] = [];
-  serializeNode(node, 0, out);
+  serializeNode(node, 0, out, max);
   return out.join("\n");
 }

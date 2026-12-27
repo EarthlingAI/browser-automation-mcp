@@ -19,7 +19,7 @@
   // loaded — preserves the in-page ref maps so refs stay stable and resolvable
   // across an action sequence. Bump the integer when changing the in-page
   // contract (new act kind, return-shape change, ref-identity scheme).
-  const HELPERS_VERSION = 16;
+  const HELPERS_VERSION = 17;
   if (globalThis.__mcpHelpersVersion === HELPERS_VERSION) return;
   globalThis.__mcpHelpersVersion = HELPERS_VERSION;
   globalThis.__mcpHelpersLoaded = true;
@@ -55,9 +55,8 @@
     ARTICLE: "article",
   };
 
-  // Name-clamp gates for the textContent fallback in nameOf (leaf vs wrapper —
-  // see the comment there).
-  const MAX_NAME_LENGTH = 300;
+  // Above this, a control or heading that wraps other elements is not named
+  // from its text: the text nodes inside it carry it instead (see nameOf).
   const MAX_CONTAINER_NAME_LENGTH = 200;
 
   const INTERACTIVE_TAGS = new Set([
@@ -69,6 +68,23 @@
   ]);
   const INTERACTIVE_ROLE_RE =
     /^(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem|menuitemcheckbox|menuitemradio|tab|listbox|option|slider|spinbutton|switch)$/i;
+
+  // Roles whose name is their content, so a wrapper of this kind may be named
+  // from the text inside it.
+  const NAME_FROM_CONTENT_RE =
+    /^(button|link|checkbox|radio|menuitem|menuitemcheckbox|menuitemradio|tab|option|switch|treeitem|heading|text)$/;
+  // Controls, whose label stands for their content.
+  const LABELLED_CONTROL_RE =
+    /^(button|link|checkbox|radio|menuitem|menuitemcheckbox|menuitemradio|tab|option|switch|slider)$/;
+  // Elements whose text nodes are not page text (a textarea's is its default
+  // value; the live one is reported as the field's value).
+  const NO_TEXT_TAGS = new Set([
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "TEMPLATE",
+    "TEXTAREA",
+  ]);
 
   function roleOf(el) {
     const explicit = el.getAttribute?.("role");
@@ -124,26 +140,30 @@
     if (el.tagName === "IMG") return el.getAttribute("alt") || "";
     const title = el.getAttribute("title");
     if (title) return title.trim();
-    // Text-content fallback, split by element shape (HELPERS_VERSION 12):
-    //   - LEAF elements (no element children) are genuine text carriers — a
-    //     long table cell, a paragraph-sized list entry. Clamp with a VISIBLE
-    //     trailing "…" so the agent sees the cut instead of a nameless node.
-    //   - Elements WITH element children are wrappers whose textContent is the
-    //     concatenation of everything inside; a big one exceeding the gate
-    //     stays NAMELESS so structural containers don't balloon the kept set
-    //     (the pruner drops unnamed structure; the real text lives in the
-    //     descendants).
+    // Text-content fallback. An element without element children is a text
+    // carrier and is named with all of its text; the bridge owns shortening.
+    // A wrapper takes its content's text only where the role is named that way,
+    // and only while it is label-sized. Every other wrapper stays nameless,
+    // because walkA11y reports the text inside it as nodes of its own.
     const txt = (el.textContent || "").trim();
-    if (!txt) return "";
-    if (el.childElementCount === 0) {
-      if (txt.length <= MAX_NAME_LENGTH) return txt;
-      let cut = txt.slice(0, MAX_NAME_LENGTH - 1);
-      // Don't split a surrogate pair at the cut — a trailing lone high
-      // surrogate is invalid UTF-16 and garbles JSON/rendering downstream.
-      if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
-      return cut + "…";
-    }
-    return txt.length <= MAX_CONTAINER_NAME_LENGTH ? txt : "";
+    if (!txt || el.childElementCount === 0) return txt;
+    return txt.length <= MAX_CONTAINER_NAME_LENGTH &&
+      NAME_FROM_CONTENT_RE.test(roleOf(el) || "")
+      ? txt
+      : "";
+  }
+
+  const squash = (s) => s.replace(/\s+/g, "").toLowerCase();
+
+  // The text an element's name already tells the agent, squashed, or null when
+  // the name leaves its content unsaid. Text nodes below it are reported only
+  // where they add to this.
+  function saidByName(el, role, name) {
+    if (!name) return null;
+    const said = squash(name);
+    if (LABELLED_CONTROL_RE.test(role)) return said;
+    const txt = el.textContent || "";
+    return squash(txt) === said ? said : null;
   }
 
   function valueOf(el) {
@@ -151,8 +171,11 @@
       el.tagName === "INPUT" ||
       el.tagName === "TEXTAREA" ||
       el.tagName === "SELECT"
-    )
-      return el.value ?? "";
+    ) {
+      const value = el.value ?? "";
+      // The page shows dots for a password; so does the snapshot.
+      return el.type === "password" ? "•".repeat(value.length) : value;
+    }
     return undefined;
   }
 
@@ -254,9 +277,10 @@
   // nodes stay garbage-collectable (this runs inside the user's real browser).
   // Neither structure is reset on __mcpA11y(); a re-rendered element is a new
   // object and correctly earns a fresh id.
-  /** @type {WeakMap<Element, string>} stable element→id identity */
+  // Text nodes take ids the same way; a ref to one acts on its parent element.
+  /** @type {WeakMap<Element | Text, string>} stable node→id identity */
   const elementIds = new WeakMap();
-  /** @type {Map<string, WeakRef<Element>>} id→element reverse lookup (self-pruning) */
+  /** @type {Map<string, WeakRef<Element | Text>>} id→node reverse lookup (self-pruning) */
   const nodeMap = new Map();
   let persistentCounter = 0;
 
@@ -279,8 +303,11 @@
    *   the element's OWN document's viewport, so inside a same-origin child frame
    *   we add the frame's content-box origin (in top coords) to lift descendant
    *   rects to top-viewport space. Shadow roots add nothing (same document).
+   * @param {{said:string|null, block:string|undefined}} [text]
+   *   What an ancestor's name already says, and the id of the nearest block
+   *   box: text sharing a block is one run of prose, which the pruner joins.
    */
-  function walkA11y(el, depth, offset) {
+  function walkA11y(el, depth, offset, text) {
     offset = offset || { dx: 0, dy: 0, frameDepth: 0 };
     const rect = el.getBoundingClientRect();
     if (!isVisible(el, rect)) return null;
@@ -290,12 +317,23 @@
     // WITH children (or a shadow host / frame) might wrap rendered content;
     // recurse before bailing.
     const zeroRect = rect.width === 0 || rect.height === 0;
-    if (zeroRect && el.children.length === 0 && !hasShadow && !isFrame)
+    const style = viewOf(el).getComputedStyle(el);
+    if (
+      zeroRect &&
+      el.children.length === 0 &&
+      !hasShadow &&
+      !isFrame &&
+      style.display !== "contents" // no box of its own, but its text has one
+    )
       return null;
     const role = roleOf(el);
     const name = role ? nameOf(el) : "";
     const nodeId = idFor(el);
-    const style = viewOf(el).getComputedStyle(el);
+    const inline = style.display === "inline" || style.display === "contents";
+    const inner = {
+      said: saidByName(el, role, name) ?? text?.said ?? null,
+      block: inline && text?.block ? text.block : nodeId,
+    };
     const absLeft = rect.left + offset.dx;
     const absTop = rect.top + offset.dy;
     const node = {
@@ -372,25 +410,51 @@
       } catch {}
     }
 
-    for (const child of Array.from(el.children)) {
-      const sub = walkA11y(child, depth + 1, offset);
-      if (sub) node.children.push(sub);
-    }
+    walkChildren(el, node, depth, offset, inner);
     // Open shadow root: its children render in the host's coordinate space
     // (same document), so the SAME offset applies. Surfaces web components (e.g.
     // UI5 custom elements) that a light-DOM-only walk would never see.
-    if (hasShadow) {
-      for (const child of Array.from(el.shadowRoot.children)) {
-        const sub = walkA11y(child, depth + 1, offset);
-        if (sub) node.children.push(sub);
-      }
-    }
+    if (hasShadow) walkChildren(el.shadowRoot, node, depth, offset, inner);
     // Child frame: descend if same-origin (mutates `node` in place — marks a
     // cross-origin boundary as a leaf, or splices the frame document's subtree).
     if (isFrame)
       descendFrame(el, node, depth, offset, absLeft, absTop, role, name);
-    if (node.children.length === 0 && !role && name) node.role = "text";
     return node;
+  }
+
+  // Whitespace seen since the last text node, which the next one must keep:
+  // `<b>a</b> <i>b</i>` reads "a b", not "ab".
+  let gap = false;
+
+  function walkChildren(parent, node, depth, offset, text) {
+    const readsText = !NO_TEXT_TAGS.has(parent.tagName);
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType === 1) {
+        if (child.tagName === "BR") gap = true;
+        const sub = walkA11y(child, depth + 1, offset, text);
+        if (sub) node.children.push(sub);
+      } else if (child.nodeType === 3 && readsText) {
+        let name = (child.data || "").replace(/\s+/g, " ");
+        if (!name) continue;
+        if (name === " ") {
+          gap = true;
+          continue;
+        }
+        if (text.said?.includes(squash(name))) continue;
+        if (gap && name[0] !== " ") name = " " + name;
+        gap = false;
+        // No rect: a badge on the element's own box is enough in a screenshot.
+        node.children.push({
+          nodeId: idFor(child),
+          role: "text",
+          name,
+          block: text.block,
+          depth: depth + 1,
+          inViewport: node.inViewport,
+          children: [],
+        });
+      }
+    }
   }
 
   /**
@@ -453,6 +517,9 @@
       nodeMap.delete(String(ref));
       return null;
     }
+    // Text is acted on through the element that holds it.
+    if (el.nodeType === 3)
+      return el.parentElement || /** @type {any} */ (el.parentNode).host || null;
     return el;
   }
 

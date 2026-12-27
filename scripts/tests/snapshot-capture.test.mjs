@@ -59,7 +59,7 @@ test("snapshot_capture command carries the unified-capture options verbatim", as
   // Round 7: no `format` arg — derived from save_to_path (false → JPEG).
   await runUnifiedCapture(ctx, 11, {
     detail: "standard",
-    limit: 250,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "annotated",
     quality: 85,
@@ -72,7 +72,6 @@ test("snapshot_capture command carries the unified-capture options verbatim", as
   assert.equal(cap.withTree, true);
   assert.equal(cap.withScreenshot, true);
   assert.equal(cap.viewportOnly, false);
-  assert.equal(cap.limit, 250);
   // Format defaults to jpeg when save_to_path:false (no extension to infer from).
   assert.equal(cap.format, "jpeg");
   assert.equal(cap.quality, 85);
@@ -91,7 +90,7 @@ test("annotate_image command carries imageBase64, rects, cssViewport, and the fu
   ctx.session.lastLeasedTab = 11;
   await runUnifiedCapture(ctx, 11, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "annotated",
     quality: 70,
@@ -129,7 +128,7 @@ test("screenshot:\"off\" → only one hop (no annotate_image)", async () => {
   ctx.session.lastLeasedTab = 1;
   const out = await runUnifiedCapture(ctx, 1, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: true,
     screenshot: "off",
     quality: 70,
@@ -278,7 +277,7 @@ test("screenshot:\"off\" → snapshot_capture hop sets withScreenshot:false, no 
   ctx.session.lastLeasedTab = 1;
   const out = await runUnifiedCapture(ctx, 1, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "off",
     quality: 70,
@@ -313,7 +312,7 @@ test("screenshot:\"annotated\" → 2 hops, image carries annotated bytes", async
   ctx.session.lastLeasedTab = 2;
   const out = await runUnifiedCapture(ctx, 2, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "annotated",
     quality: 70,
@@ -340,7 +339,7 @@ test("screenshot:\"raw\" → 1 hop only, image carries the raw capture bytes (no
   ctx.session.lastLeasedTab = 3;
   const out = await runUnifiedCapture(ctx, 3, {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "raw",
     quality: 70,
@@ -389,7 +388,7 @@ const TREE_NESTED = {
 function treeOpts(extra = {}) {
   return {
     detail: "standard",
-    limit: 500,
+    maxChars: 25_000,
     viewportOnly: false,
     screenshot: "off",
     quality: 70,
@@ -480,30 +479,128 @@ test("scope with no prior snapshot at all → actionable error", async () => {
   );
 });
 
-// CP3 — the pruner's recovery notice (set on any cap-ladder reduction) must be
-// inlined as the outline's first line, prefixed "NOTE: ". limit:1 on a 2-node
-// tree trips the ladder deterministically with no real page.
-test("meta.notice is inlined as the outline's first line (NOTE: prefix)", async () => {
-  const { ctx } = makeCtx([
-    { tree: TREE_ONE_BUTTON, screenshot: undefined, cssViewport: { w: 1024, h: 768 } },
-  ]);
-  ctx.session.lastLeasedTab = 5;
-  const out = await runUnifiedCapture(ctx, 5, {
-    detail: "standard",
-    limit: 1,
-    viewportOnly: false,
-    screenshot: "off",
-    quality: 70,
-    save_to_path: false,
-    withTree: true,
-  });
-  assert.ok(out.payload.meta.truncated, "prefix cut surfaces meta.truncated");
-  assert.equal(out.payload.meta.truncated.shown, 1);
-  assert.equal(out.payload.meta.truncated.total, 2);
-  assert.match(out.payload.meta.notice, /first omitted/i, "meta carries the recovery notice");
-  assert.ok(
-    out.payload.tree.startsWith("NOTE: "),
-    `outline must lead with the NOTE: line, got: ${out.payload.tree.slice(0, 40)}`,
+// ── maxChars, from, find: what is shown, and the NOTE that says the rest ─────
+
+const longPage = (extra = []) => ({
+  nodeId: "root",
+  role: "WebArea",
+  name: "T",
+  depth: 0,
+  cssViewport: { w: 1024, h: 768 },
+  children: [
+    ...Array.from({ length: 100 }, (_, i) => ({
+      nodeId: String(i + 1),
+      role: "button",
+      name: `Button number ${i + 1}`,
+      depth: 1,
+      rect: { x: 0, y: i * 20, w: 100, h: 18 },
+      inViewport: i < 38,
+      children: [],
+    })),
+    ...extra,
+  ],
+});
+
+const capture = (ctx, extra) => {
+  ctx.session.lastLeasedTab = 7;
+  ctx.session.lastSnapshotTabId ??= 7;
+  return runUnifiedCapture(ctx, 7, treeOpts(extra));
+};
+const pageCtx = (tree) =>
+  makeCtx([{ tree, screenshot: undefined, cssViewport: { w: 1024, h: 768 } }]).ctx;
+
+test("an over-budget page leads with a NOTE giving the ref to continue from", async () => {
+  const out = await capture(pageCtx(longPage()), { maxChars: 2000 });
+  const [note, ...outline] = out.payload.tree.split("\n");
+  const { shown, total, continue_from } = out.payload.meta.truncated;
+  assert.equal(total, 101);
+  assert.equal(outline.length, shown);
+  assert.ok(outline.join("\n").length <= 2000);
+  assert.ok(note.startsWith(`NOTE: showing ${shown} of 101 nodes. Continue with from:"${continue_from}"`));
+  assert.equal(out.payload.meta.notice, note.slice("NOTE: ".length));
+});
+
+test("refs that were not shown are still actable", async () => {
+  const ctx = pageCtx(longPage());
+  await capture(ctx, { maxChars: 2000 });
+  assert.ok(ctx.session.lastSnapshotRefs.has("100"));
+  assert.equal(ctx.session.lastPrunedTree.children.length, 100, "and the diff baseline is the whole page");
+});
+
+test("find reports its match count and says so when there is none", async () => {
+  const hit = await capture(pageCtx(longPage()), { maxChars: 2000, find: "number 73" });
+  assert.equal(hit.payload.meta.matches, 1);
+  assert.match(hit.payload.tree, /Button number 73" \[ref=73\]/);
+  const miss = await capture(pageCtx(longPage()), { maxChars: 2000, find: "absent" });
+  assert.equal(miss.payload.meta.matches, 0);
+  assert.match(miss.payload.tree, /^NOTE: 0 nodes contain "absent"/);
+});
+
+test("a from ref that left the page is an error naming the way back", async () => {
+  await assert.rejects(
+    capture(pageCtx(longPage()), { from: "999" }),
+    /from ref 999 is not in this snapshot/,
   );
-  assert.match(out.payload.tree.split("\n")[0], /first omitted/i, "NOTE: line carries the notice text");
+});
+
+test("from on a tab that was not last-snapshotted → cross-tab error", async () => {
+  const ctx = pageCtx(longPage());
+  ctx.session.lastSnapshotTabId = 8;
+  await assert.rejects(capture(ctx, { from: "5" }), /refs are per-tab/);
+});
+
+test("text cut for length is whole when scoped to its ref", async () => {
+  const long = `${"word ".repeat(600)}END`;
+  const paragraph = {
+    nodeId: "200",
+    role: "paragraph",
+    depth: 1,
+    inViewport: true,
+    children: [
+      { nodeId: "201", role: "text", name: long.slice(0, 1500), block: "200", depth: 2, inViewport: true, children: [] },
+      { nodeId: "202", role: "text", name: long.slice(1500), block: "200", depth: 2, inViewport: true, children: [] },
+    ],
+  };
+  const whole = await capture(pageCtx(longPage([paragraph])), {});
+  assert.match(whole.payload.tree, /…" \(\+\d+ chars\) \[ref=201\]/);
+  assert.ok(!whole.payload.tree.includes("END"));
+  const scoped = await capture(pageCtx(longPage([paragraph])), { scope: "201" });
+  assert.ok(scoped.payload.tree.includes(`${long}"`), "every fragment of the paragraph, uncut");
+});
+
+test("an action that changes more than the budget shows the page and where the change starts", async () => {
+  const ctx = pageCtx(
+    longPage(
+      Array.from({ length: 80 }, (_, i) => ({
+        nodeId: String(300 + i),
+        role: "button",
+        name: `Added line ${i} with some more words in it`,
+        depth: 1,
+        inViewport: true,
+        children: [],
+      })),
+    ),
+  );
+  const before = pageCtx(longPage());
+  await capture(before, {});
+  ctx.session.lastPrunedTree = before.session.lastPrunedTree;
+  ctx.session.lastPrunedTreeTabId = 7;
+  const out = await capture(ctx, { maxChars: 2000, allowDiff: true });
+  assert.equal(out.payload.meta.mode, "full");
+  assert.match(out.payload.meta.notice, /what it added starts at from:"300"/);
+});
+
+test("badges are asked for only where the picture shows the element", async () => {
+  const { ctx, calls } = makeCtx([
+    {
+      tree: longPage(),
+      screenshot: { format: "jpeg", dataBase64: "raw" },
+      cssViewport: { w: 1024, h: 768 },
+    },
+    { format: "jpeg", dataBase64: "annotated" },
+  ]);
+  await capture(ctx, { screenshot: "annotated" });
+  const badged = calls[1].command.rects.map((r) => r.ref);
+  assert.ok(badged.includes("38"));
+  assert.ok(!badged.includes("40"));
 });

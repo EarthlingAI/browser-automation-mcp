@@ -32,11 +32,13 @@
 import {
   prune,
   type PrunedNode,
+  type FrameSummary,
   type PruneMeta,
   RawNode,
 } from "../../snapshot/prune";
-import { serializeTree } from "../../snapshot/serialize";
-import { serializeDiff } from "../../snapshot/diff";
+import { field, FIELD_CHARS, LABEL_CHARS, serializeTree } from "../../snapshot/serialize";
+import { firstAddedRef, serializeDiff } from "../../snapshot/diff";
+import { windowTree } from "../../snapshot/window";
 import type { TabId } from "../../protocol";
 import {
   type ImagePayload,
@@ -69,7 +71,8 @@ export type ScreenshotMode = "off" | "annotated" | "raw";
 
 export interface CaptureOpts {
   detail: "standard" | "full";
-  limit: number;
+  /** Longest outline to return, in characters. */
+  maxChars: number;
   viewportOnly: boolean;
   screenshot: ScreenshotMode;
   // No `format` here — Round 7 removed the agent-facing param. Format is
@@ -80,7 +83,7 @@ export interface CaptureOpts {
   /** false → no save (default). true → auto-named in outputs_dir. String → explicit path. */
   save_to_path: boolean | string;
   /**
-   * Offload the FULL UNCAPPED outline (no limit, no viewport filter; honours
+   * Offload the FULL UNCAPPED outline (no budget, no viewport filter; honours
    * `scope`) to a .txt/.md file. PER-CALL ONLY (invariant #39). The uncapped
    * tree's refs merge into `refRegistry` only — never `lastSnapshotRefs` — so
    * refs the agent reads from the file resolve via the standard
@@ -93,8 +96,9 @@ export interface CaptureOpts {
    * CP5: when true (the auto-snapshot replay path), emit a diff against the
    * previous pruned tree of this tab instead of the full outline — provided a
    * comparable prior tree exists and the delta is actually smaller than the full
-   * outline. Explicit `browser_snapshot` leaves this false (default) and always
-   * returns full. Either way the new tree becomes the next diff baseline.
+   * outline and fits the budget. Explicit `browser_snapshot` leaves this false
+   * (default) and always returns the outline. Either way the new tree, whole,
+   * becomes the next diff baseline.
    */
   allowDiff?: boolean;
   /**
@@ -112,6 +116,10 @@ export interface CaptureOpts {
    * next action's auto-diff doesn't report every out-of-scope node as added.
    */
   scope?: string;
+  /** Read on from this ref instead of the top. PER-CALL ONLY, like `scope`. */
+  from?: string;
+  /** Return only nodes containing this text. PER-CALL ONLY, like `scope`. */
+  find?: string;
 }
 
 export interface CaptureResult {
@@ -155,9 +163,28 @@ function findModalNode(node: RawNode): RawNode | undefined {
   return findRaw(node, (n) => Boolean(n.modal));
 }
 
-/** Locate the raw node whose nodeId equals the agent-visible ref. */
-function findRawByNodeId(node: RawNode, nodeId: string): RawNode | undefined {
-  return findRaw(node, (n) => n.nodeId === nodeId);
+/**
+ * The raw subtree a `scope` ref names. A line of text stands for the paragraph
+ * it opens, which only its block holds in full.
+ */
+function findScope(tree: RawNode, ref: string): RawNode | undefined {
+  const node = findRaw(tree, (n) => n.nodeId === ref);
+  if (node?.block === undefined) return node;
+  return findRaw(tree, (n) => n.nodeId === node.block) ?? node;
+}
+
+/** Page-chosen text in `meta` is bounded like the outline's. */
+const FRAME_URL_CHARS = 200;
+const FRAMES_LISTED = 50;
+
+function summariseFrames(frames: FrameSummary[]): FrameSummary[] {
+  return frames.slice(0, FRAMES_LISTED).map((f) => ({
+    ...f,
+    url:
+      f.url.length > FRAME_URL_CHARS
+        ? `${f.url.slice(0, FRAME_URL_CHARS)}…`
+        : f.url,
+  }));
 }
 
 interface AnnotateImageResponse {
@@ -202,7 +229,6 @@ export async function runUnifiedCapture(
     withTree: opts.withTree,
     withScreenshot: wantImage,
     viewportOnly: opts.viewportOnly,
-    limit: opts.limit,
     format,
     quality: opts.quality,
     maxWidth: opts.maxWidth,
@@ -217,25 +243,27 @@ export async function runUnifiedCapture(
   let justPopulated = false;
 
   if (opts.withTree && captureResp.tree) {
-    // Scope: select the raw subtree BEFORE pruning, so limit/viewport/distill
+    // Scope: select the raw subtree BEFORE pruning, so budget/viewport/distill
     // all operate within the scoped region. Raw-tree nodeIds ARE the refs the
     // agent saw (including rebased fN: ids after cross-origin descent).
     let pruneRoot = captureResp.tree;
-    if (opts.scope) {
+    for (const name of ["scope", "from"] as const) {
       // Cross-tab guard: page-side node ids are per-tab and both start at 1,
       // so a ref minted on another tab would usually COLLIDE with a real node
-      // here and silently scope to the wrong element — fail loud instead
+      // here and silently pick the wrong element — fail loud instead
       // (mirrors resolveRef's cross-tab error for action refs).
-      if (ctx.session.lastSnapshotTabId !== tabId) {
+      if (opts[name] && ctx.session.lastSnapshotTabId !== tabId) {
         throw new Error(
-          `scope ref ${opts.scope} cannot be resolved on tab ${tabId} — the last snapshot was of ` +
+          `${name} ref ${opts[name]} cannot be resolved on tab ${tabId} — the last snapshot was of ` +
             (ctx.session.lastSnapshotTabId !== undefined
               ? `tab ${ctx.session.lastSnapshotTabId}`
               : `no tab`) +
-            `, and refs are per-tab. Call browser_snapshot on tab ${tabId} first, then scope to a ref from that snapshot.`,
+            `, and refs are per-tab. Call browser_snapshot on tab ${tabId} first, then use a ref from that snapshot.`,
         );
       }
-      const scoped = findRawByNodeId(captureResp.tree, opts.scope);
+    }
+    if (opts.scope) {
+      const scoped = findScope(captureResp.tree, opts.scope);
       if (!scoped) {
         throw new Error(
           `scope ref ${opts.scope} not found on tab ${tabId} — the element may have been removed, ` +
@@ -247,7 +275,6 @@ export async function runUnifiedCapture(
       pruneRoot = scoped;
     }
     const prunedTree = prune(pruneRoot, {
-      limit: opts.limit,
       viewportOnly: opts.viewportOnly,
       detail: opts.detail,
     });
@@ -256,12 +283,9 @@ export async function runUnifiedCapture(
     // browser_draw) can reject out-of-viewport coordinates with an actionable
     // error. Only set on a tree capture — that's the only hop that returns it.
     if (captureResp.cssViewport) ctx.session.lastViewport = captureResp.cssViewport;
-    // CP3: serialize the tree to the compact indented outline (a string) and
-    // surface the structured meta separately. The pruner's recovery `notice`
-    // (cap/fallback) is inlined as the outline's first line so it can't be
-    // missed; the same notice stays machine-readable in `payload.meta`. The
-    // transport envelope stays JSON (action results nest this under
-    // `payload.snapshot`); only the tree representation goes to text.
+    // The tree goes out as a compact indented outline (a string) and the
+    // structured meta separately. The transport envelope stays JSON (action
+    // results nest this under `payload.snapshot`).
     const { meta, ...rest } = prunedTree;
     const newTree = rest as PrunedNode;
     // CP5: on the auto-snapshot path (allowDiff), serialize a diff against the
@@ -285,7 +309,7 @@ export async function runUnifiedCapture(
     // every frame the walk saw). Loud cross-origin boundaries (invariant #20):
     // a frame with `descended:false` was not traversed by the default snapshot.
     if (captureResp.tree.frames?.length) {
-      snapMeta.frames = captureResp.tree.frames;
+      snapMeta.frames = summariseFrames(captureResp.tree.frames);
     }
     // Modal awareness: surface the page's active modal layer (open <dialog>,
     // aria-modal overlay, fullscreen lock) from the raw tree — a modal usually
@@ -297,26 +321,78 @@ export async function runUnifiedCapture(
         type: modalNode.modal!,
         ...(modalNode.nodeId ? { ref: modalNode.nodeId } : {}),
         role: modalNode.role,
-        ...(modalNode.name ? { name: modalNode.name } : {}),
+        ...(modalNode.name
+          ? { name: modalNode.name.slice(0, LABEL_CHARS) }
+          : {}),
       };
     }
-    const fullBody = serializeTree(newTree);
-    let body: string;
+    // Refs, the diff baseline and `total_candidates` all describe the whole
+    // tree; only what is printed is held to the budget.
+    const notes: string[] = [];
+    let body: string | undefined;
     if (prior) {
       const diffBody = serializeDiff(prior, newTree);
-      if (diffBody.length < fullBody.length) {
-        body = diffBody;
-        snapMeta.mode = "diff";
-      } else {
-        body = fullBody;
-        snapMeta.mode = "full";
+      if (diffBody.length < serializeTree(newTree).length) {
+        if (diffBody.length <= opts.maxChars) {
+          body = diffBody;
+          snapMeta.mode = "diff";
+        } else {
+          const added = firstAddedRef(prior, newTree);
+          notes.push(
+            `this action changed more than fits in maxChars (${diffBody.slice(0, diffBody.indexOf("\n"))}), so the page is shown instead` +
+              (added ? `; what it added starts at from:"${added}"` : ""),
+          );
+        }
       }
-    } else {
-      body = fullBody;
-      snapMeta.mode = "full";
     }
-    // Lead the outline with every note that must not be missed: the pruner's
-    // recovery notice (cap/fallback) plus any STANDING environment condition —
+    if (body === undefined) {
+      snapMeta.mode = "full";
+      // Scoping to a node is how its cut text is read, so nothing within the
+      // scope is cut short of the budget itself.
+      const fieldChars = opts.scope
+        ? opts.maxChars
+        : Math.min(FIELD_CHARS, opts.maxChars);
+      const shown = windowTree(newTree, {
+        maxChars: opts.maxChars,
+        fieldChars,
+        from: opts.from,
+        find: opts.find,
+      });
+      if (!shown)
+        throw new Error(
+          `from ref ${opts.from} is not in this snapshot — the page changed, or the ref lies outside the scope or viewport asked for. ` +
+            `Call browser_snapshot without 'from' to start again at the top.`,
+        );
+      body = serializeTree(shown.tree, fieldChars);
+      if (shown.matches !== undefined) {
+        snapMeta.matches = shown.matches;
+        notes.push(
+          `${shown.matches} ${shown.matches === 1 ? "node contains" : "nodes contain"} ${field(opts.find!, LABEL_CHARS)}` +
+            (shown.matches
+              ? `, shown with neighbours. Read on from any ref with from:"<ref>"`
+              : `. Try fewer words: text split by a link, drawn as an image or not yet loaded does not match`),
+        );
+      }
+      if (shown.truncated) {
+        snapMeta.truncated = shown.truncated;
+        const next = shown.truncated.continue_from;
+        const kept = [
+          opts.scope ? `scope:"${opts.scope}"` : "",
+          opts.find ? "the same find" : "",
+        ].filter(Boolean);
+        notes.push(
+          `showing ${shown.truncated.shown} of ${shown.truncated.total} nodes. Continue with from:"${next}"${kept.length ? ` and ${kept.join(" and ")}` : ""}` +
+            (opts.find ? "" : `; or find:"text" to jump to what you need`) +
+            (opts.viewportOnly || opts.find
+              ? ""
+              : `, viewportOnly:true for what is on screen`) +
+            `, scope:"<ref>" for one region`,
+        );
+      }
+    }
+    if (notes.length) snapMeta.notice = notes.join(". ");
+    // Lead the outline with every note that must not be missed: what this
+    // snapshot leaves out plus any STANDING environment condition —
     // a pending native file chooser or a blocked debugger attach changes what
     // the agent should do next, so it belongs in front of the tree, not only
     // in the structured `environment` field.
@@ -334,13 +410,13 @@ export async function runUnifiedCapture(
     }
     if (snapMeta.modal) {
       const m = snapMeta.modal;
-      const label = m.name ? ` "${m.name}"` : "";
+      const label = m.name ? ` ${field(m.name)}` : "";
       const refPart = m.ref ? ` [ref=${m.ref}]` : "";
       leadNotes.push(
         `a modal layer is active (${m.type}: ${m.role}${label}${refPart}) — interaction outside it is likely blocked; deal with the modal first`,
       );
     }
-    if (meta?.notice) leadNotes.push(meta.notice);
+    leadNotes.push(...notes);
     payload.tree = leadNotes.length
       ? `${leadNotes.map((n) => `NOTE: ${n}`).join("\n")}\n${body}`
       : body;
@@ -354,19 +430,18 @@ export async function runUnifiedCapture(
     justPopulated = true;
 
     // Tree offload: a second, UNCAPPED pipeline pass over the same raw tree
-    // (limit ∞, no viewport filter, same scope/detail) written to disk. Its
+    // (no budget, no viewport filter, same scope/detail) written to disk. Its
     // refs merge into the cumulative registry so a ref the agent reads from
     // the file is actable; non-fatal like the image save.
     if (opts.save_tree_to_path) {
       try {
         const treePath = resolveTreeSavePath(opts.save_tree_to_path, tabId);
         const uncapped = prune(pruneRoot, {
-          limit: Number.MAX_SAFE_INTEGER,
           viewportOnly: false,
           detail: opts.detail,
         });
         const { meta: _uMeta, ...uncappedTree } = uncapped;
-        writeText(treePath, serializeTree(uncappedTree as PrunedNode));
+        writeText(treePath, serializeTree(uncappedTree as PrunedNode, Infinity));
         mergeRefsIntoRegistry(
           ctx.session,
           uncappedTree as PrunedNode,
@@ -404,8 +479,13 @@ export async function runUnifiedCapture(
       ref: string;
       rect: { x: number; y: number; w: number; h: number };
     }> = [];
+    // Refs cover the whole page; only those on screen are in the picture.
+    const view = captureResp.cssViewport;
     for (const [ref, meta] of ctx.session.lastSnapshotRefs) {
       if (!meta.rect) continue;
+      const { x, y, w, h } = meta.rect;
+      if (view && (x >= view.w || y >= view.h || x + w <= 0 || y + h <= 0))
+        continue;
       rawRects.push({ ref, rect: meta.rect });
     }
     if (rawRects.length > 0) {

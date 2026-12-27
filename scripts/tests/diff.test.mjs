@@ -148,3 +148,11 @@ test("cross-origin fN: refs sort after main-frame refs by (frame, local) tuple",
   assert.equal(lines[3], '+ button "FrameOneHi" [ref=f1:9]');
   assert.equal(lines[4], '+ button "FrameTwo" [ref=f2:1]');
 });
+
+test("a change deep inside long text is shown from just before the difference", () => {
+  const lead = "x".repeat(3000);
+  const node = (name) => ({ ref: "1", role: "text", name });
+  const out = serializeDiff(node(`${lead}old end`), node(`${lead}new end`));
+  assert.match(out, /…x{40}old end" → "…x{40}new end"/);
+  assert.ok(out.length < 400);
+});

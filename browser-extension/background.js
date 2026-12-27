@@ -1705,6 +1705,7 @@ function findCrossOriginLeaf(node, url) {
 // and re-base depths so the spliced subtree is continuous under the leaf.
 function rebaseSubtree(node, n, dx, dy, ddepth) {
   if (node.nodeId !== undefined) node.nodeId = `f${n}:${node.nodeId}`;
+  if (node.block !== undefined) node.block = `f${n}:${node.block}`;
   if (node.rect) {
     node.rect.x += dx;
     node.rect.y += dy;
@@ -1728,10 +1729,18 @@ async function descendCrossOriginFrames(tabId, mainTree) {
   // Candidate frames to descend: every non-main frame whose origin differs from
   // the top document (same-origin frames are already inline from the main walk).
   const pending = frames.filter(
-    (f) => f.frameId !== 0 && originOfUrl(f.url) !== mainOrigin,
+    (f) =>
+      f.frameId !== 0 &&
+      originOfUrl(f.url) !== mainOrigin &&
+      !isForeignExtensionUrl(f.url),
   );
   const registry = new Map();
   if (!mainTree.frames) mainTree.frames = [];
+  // Chrome never lets one extension into another's frame, so asking again
+  // cannot help; say so instead of leaving it looking like a failed attempt.
+  for (const entry of mainTree.frames)
+    if (isForeignExtensionUrl(entry.url))
+      entry.reason = "belongs to another browser extension; cannot be read";
   // Rounds: a frame can only splice once its parent's subtree is present, so we
   // re-sweep until a full pass makes no progress.
   let progressed = true;
@@ -2226,6 +2235,13 @@ async function leaseAttach(tabId) {
   }
 }
 
+function isForeignExtensionUrl(url) {
+  return (
+    !!url?.startsWith("chrome-extension://") &&
+    !url.startsWith(`chrome-extension://${chrome.runtime.id}`)
+  );
+}
+
 /**
  * Likely-culprit naming for a blocked attach: another extension's frames
  * inside the tab. Chrome refuses debugger.attach while a different debugger
@@ -2238,12 +2254,7 @@ async function listForeignExtensionOrigins(tabId) {
     const frames = await chrome.webNavigation.getAllFrames({ tabId });
     const origins = new Set();
     for (const f of frames ?? []) {
-      if (
-        f.url?.startsWith("chrome-extension://") &&
-        !f.url.startsWith(`chrome-extension://${chrome.runtime.id}`)
-      ) {
-        origins.add(new URL(f.url).origin);
-      }
+      if (isForeignExtensionUrl(f.url)) origins.add(new URL(f.url).origin);
     }
     return [...origins];
   } catch {

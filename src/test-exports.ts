@@ -11,6 +11,7 @@ export { prune, type RawNode, type PrunedNode } from "./snapshot/prune";
 export { distill } from "./snapshot/distill";
 export { serializeTree } from "./snapshot/serialize";
 export { serializeDiff } from "./snapshot/diff";
+export { windowTree } from "./snapshot/window";
 export { parseRef, formatRef, compareRefs } from "./snapshot/ref";
 export { BridgeSession } from "./bridge/session";
 export {

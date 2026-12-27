@@ -2,7 +2,7 @@
  * Accessibility tree pruner — deterministic, document-order, facts-only.
  *
  * Input: a raw a11y tree as produced by the extension's in-DOM walker.
- * Output: a filtered + losslessly-distilled + capped tree in document order,
+ * Output: a filtered + losslessly-distilled tree in document order,
  * with refs that map 1:1 to the page-side nodeIds.
  *
  * Pipeline (fully deterministic — no scoring, no salience ranking anywhere):
@@ -12,11 +12,9 @@
  *   2. build   — reconstruct the kept nodes into a tree (nearest kept ancestor).
  *   3. distill — lossless structural compression (see distill.ts): merges and
  *      unwraps redundancy without ever removing a fact-bearing node.
- *   4. cap ladder — if the distilled tree still exceeds `limit`: first retry
- *      scoped to the viewport (`meta.viewport_fallback`), then a document-order
- *      prefix cut (`meta.truncated`). Every reduction is LOUD — a
- *      machine-readable meta twin plus a `notice` naming the exact recovery
- *      levers (`limit`, `scope`, `viewportOnly`, `save_tree_to_path`).
+ *
+ * The result is the whole page (or its viewport, when asked). Choosing how much
+ * of it to show is window.ts's job alone.
  */
 
 import { distill } from "./distill";
@@ -27,6 +25,13 @@ import {
   NAV_ROLES,
   TABLE_ROLES,
 } from "./roles";
+
+/** A child frame the walk met. `reason` says why one can never be read. */
+export interface FrameSummary {
+  url: string;
+  descended: boolean;
+  reason?: string;
+}
 
 export interface RawNode {
   nodeId?: string;
@@ -57,6 +62,12 @@ export interface RawNode {
   modal?: "dialog" | "ariaModal" | "fullscreen";
   position?: string;
   /**
+   * On a text node: the id of the block box it flows in. Text nodes that are
+   * neighbours in one block are one run of prose, and carry their own edge
+   * whitespace so they join exactly.
+   */
+  block?: string;
+  /**
    * Set by helpers.js when this interactive element is NOT the topmost
    * hit-tested element at its own centre — a ghost/under-layer node (e.g. a
    * stale carousel slide kept mounted under the active one). Passed through to
@@ -86,7 +97,7 @@ export interface RawNode {
    * through: `runUnifiedCapture` reads `tree.frames` and surfaces it as
    * `meta.frames` so skipped frames are loud (invariant #20).
    */
-  frames?: Array<{ url: string; descended: boolean }>;
+  frames?: FrameSummary[];
   /**
    * Page CSS-pixel viewport (`window.innerWidth` × `innerHeight`) at snapshot
    * time. Set on the tree root only by `helpers.js::__mcpA11y`. The pruner
@@ -114,8 +125,8 @@ export interface PrunedNode {
   occluded?: boolean;
   values?: string[];
   /**
-   * Set on a table/grid/treegrid node when the cap ladder (viewport fallback
-   * or prefix cut) removed some of its rows — the serializer appends
+   * Set on a table/grid/treegrid node when some of its rows are not shown
+   * (`viewportOnly`, or the character budget) — the serializer appends
    * `(showing X of Y rows)` so a partial table is loud. Rendering annotation
    * only: deliberately NOT diff-tracked (row added/removed lines already
    * convey row churn).
@@ -127,56 +138,27 @@ export interface PrunedNode {
   /** Cross-origin frame whose subtree WAS descended (Phase 4b). */
   frameDescended?: boolean;
   frameUrl?: string;
+  /** See RawNode.block. Keeps separate paragraphs apart; never rendered. */
+  block?: string;
   children?: PrunedNode[];
 }
 
 export interface PruneOptions {
-  limit?: number;
   viewportOnly?: boolean;
   detail?: "standard" | "full";
 }
 
 export interface PruneMeta {
-  /**
-   * Node count of the full-page tree after keep-filtering and distillation but
-   * BEFORE any viewport fallback or prefix cut — i.e. how many nodes a snapshot
-   * with a sufficient `limit` would return. Always surfaced so the agent can
-   * tell whether the returned tree is the whole page.
-   */
+  /** Nodes on the whole page after pruning, whatever part of it is shown. */
   total_candidates?: number;
   /**
-   * Set only when the pruner auto-engaged viewport-only mode because the
-   * distilled full-page tree exceeded `limit` AND the caller did not pass
-   * `viewportOnly:true` explicitly. The agent can react by scrolling, raising
-   * `limit`, scoping to a subtree, or offloading the full tree to a file.
+   * Set when the character budget ended the outline early. `total` counts the
+   * tree that was cut, `continue_from` is the first node that did not fit.
    */
-  viewport_fallback?: {
-    active: true;
-    reason: "page_too_large";
-    threshold: number;
-    total_candidates: number;
-  };
-  /**
-   * Set only when the tree was cut to a document-order prefix because it still
-   * exceeded `limit` after the viewport fallback (or the fallback was skipped).
-   * `total` is the node count of the tree that was cut (the viewport-scoped
-   * count when the fallback engaged); `first_omitted_ref` is the ref of the
-   * first node in document order that did NOT fit — the agent can scope
-   * straight to its region to see what follows.
-   */
-  truncated?: {
-    shown: number;
-    total: number;
-    first_omitted_ref?: string;
-  };
-  /**
-   * Agent-actionable recovery hint, set whenever the pruner returned less than
-   * the full tree — the one channel the agent reads to know what it didn't see
-   * and how to get it. Surfaced inline as the first line of the serialized
-   * outline (see snapshot/serialize.ts) so it can't be missed. Every entry in
-   * the cap ladder writes a machine-readable meta twin alongside it
-   * (viewport_fallback / truncated).
-   */
+  truncated?: { shown: number; total: number; continue_from: string };
+  /** Set with `find`: how many nodes match. */
+  matches?: number;
+  /** What this snapshot leaves out and how to get it, as said in its NOTE. */
   notice?: string;
   /**
    * The ref this snapshot was scoped to, when the caller passed `scope`. Set
@@ -202,7 +184,7 @@ export interface PruneMeta {
    * root, which the pruner doesn't carry through), and only when ≥1 child frame
    * exists. Makes a skipped cross-origin frame loud (invariant #20).
    */
-  frames?: Array<{ url: string; descended: boolean }>;
+  frames?: FrameSummary[];
   /**
    * The page's active modal layer, when one exists — the first raw-tree node
    * flagged `modal` by helpers.js (open `<dialog>`, aria-modal="true", or the
@@ -231,94 +213,21 @@ export function prune(
   root: RawNode,
   opts: PruneOptions = {},
 ): PrunedNode & { meta?: PruneMeta } {
-  const limit = opts.limit ?? 1500;
-  const explicitViewportOnly = opts.viewportOnly === true;
   const detail = opts.detail ?? "standard";
-
-  // Full-page pass first, always — `total_candidates` reports the whole page's
-  // distilled size even when the output is ultimately viewport-scoped, so the
-  // agent can tell how much page exists beyond what it sees.
+  // Always built, so `total_candidates` and a table's row total describe the
+  // whole page even when only its viewport is returned.
   const full = buildDistilled(root, detail, false);
-  const total_candidates = full.count;
-
-  const meta: PruneMeta = { total_candidates };
-  const notices: string[] = [];
-
-  let tree: PrunedNode;
-  let count: number;
-  if (explicitViewportOnly) {
-    // The caller asked for viewport scoping — no fallback meta/notice needed.
-    ({ tree, count } = buildDistilled(root, detail, true));
-  } else {
-    ({ tree, count } = full);
-    if (count > limit) {
-      // Cap ladder step 1: retry scoped to the viewport. Skipped when the
-      // viewport subset is EMPTY (e.g. the page scrolled past all semantic
-      // content) — a prefix of the full tree beats an empty snapshot — and when
-      // it wouldn't reduce anything (everything already in-viewport): a no-op
-      // "scoped to the viewport" claim would be dishonest noise.
-      // "Empty" here means root-only (count ≤ 1): the document root always
-      // survives the viewport gate, so a page scrolled past all semantic
-      // content yields a bare-root tree, not a literally empty one.
-      const vp = buildDistilled(root, detail, true);
-      if (vp.count > 1 && vp.count < count) {
-        tree = vp.tree;
-        count = vp.count;
-        meta.viewport_fallback = {
-          active: true,
-          reason: "page_too_large",
-          threshold: limit,
-          total_candidates,
-        };
-        notices.push(
-          `This page is large — ${total_candidates} nodes after pruning, over 'limit' (${limit}) — so the snapshot is scoped to the in-viewport subset. To reach the rest: scroll and re-snapshot, raise 'limit', scope to a subtree with scope:"<ref>", or write the full tree to a file with save_tree_to_path:true.`,
-        );
-      } else if (vp.count <= 1) {
-        notices.push(
-          `This page is large (${total_candidates} nodes, over 'limit' ${limit}) and its in-viewport subset is empty, so the snapshot shows the whole page truncated in document order.`,
-        );
-      }
-      // else: everything is already in-viewport — the viewport pass wouldn't
-      // reduce anything, so fall straight through to the prefix cut.
-    }
+  let tree = full;
+  if (opts.viewportOnly) {
+    tree = buildDistilled(root, detail, true);
+    annotateRowsShown(tree, full);
   }
-
-  // Cap ladder step 2: document-order prefix cut. Preorder prefix ⇒ every kept
-  // node's ancestors are kept; the cut point is named so the agent can scope
-  // straight to the region that follows it.
-  if (count > limit) {
-    const cut = capToPrefix(tree, limit);
-    tree = cut.tree;
-    meta.truncated = {
-      shown: Math.min(limit, count),
-      total: count,
-      ...(cut.firstOmittedRef !== undefined
-        ? { first_omitted_ref: cut.firstOmittedRef }
-        : {}),
-    };
-    // The viewportOnly lever only helps when the cut tree is NOT already
-    // viewport-scoped (explicitly or via the fallback above) — offering it
-    // then would be a dead lever.
-    const alreadyViewport = explicitViewportOnly || meta.viewport_fallback;
-    notices.push(
-      `Showing the first ${meta.truncated.shown} of ${count} nodes in document order — the first omitted node is [ref=${cut.firstOmittedRef ?? "?"}]. To recover the rest: raise 'limit' (now ${limit}), scope to a subtree with scope:"<ref>", ${alreadyViewport ? "" : "pass viewportOnly:true, "}or write the full tree to a file with save_tree_to_path:true.`,
-    );
-  }
-
-  // Table row-count annotation: any table whose rows were removed by the cap
-  // ladder says so on its own line — `(showing X of Y rows)` — so a partial
-  // table can never masquerade as a complete one.
-  annotateRowsShown(tree, full.tree);
-
-  if (notices.length) meta.notice = notices.join(" ");
-  const out = tree as PrunedNode & { meta?: PruneMeta };
-  out.meta = meta;
-  return out;
+  return { ...tree, meta: { total_candidates: countNodes(full) } };
 }
 
 /**
- * Compare each table/grid node in the FINAL tree against its counterpart in the
- * full (pre-ladder) tree by ref; where the ladder removed rows, stamp
+ * Compare each table/grid node in the viewport tree against its counterpart in
+ * the full tree by ref; where the viewport left rows out, stamp
  * `rowsShown {shown, total}`. Row counts span the whole subtree (rowgroups
  * nest between a table and its rows in full mode). No-op when the final tree
  * IS the full tree (shown always equals total).
@@ -362,7 +271,7 @@ function dropNameRestatedByValues(node: PrunedNode): void {
  * nested tables, which carry their own independent `rowsShown` annotation.
  * Counting through them would report an outer count that is numerically false.
  */
-function countRows(n: PrunedNode): number {
+export function countRows(n: PrunedNode): number {
   let count = n.role === "row" ? 1 : 0;
   if (n.children)
     for (const c of n.children)
@@ -372,18 +281,15 @@ function countRows(n: PrunedNode): number {
 
 /**
  * One deterministic pipeline pass: collect (keep-rules, DFS preorder) → build
- * (nearest-kept-ancestor tree) → distill (lossless compression). `count` is the
- * number of candidate-derived nodes in the distilled tree (the synthetic
- * multi-root sentinel "0" is not counted). Called once for the full page and —
- * only when the cap ladder engages — once more viewport-scoped; two full passes
- * beat threading a filter through incremental state (determinism over
- * cleverness).
+ * (nearest-kept-ancestor tree) → distill (lossless compression). A viewport
+ * tree is a second full pass: determinism over threading a filter through
+ * incremental state.
  */
 function buildDistilled(
   root: RawNode,
   detail: "standard" | "full",
   viewportFilter: boolean,
-): { tree: PrunedNode; count: number } {
+): PrunedNode {
   // Pass 1: DFS preorder collect. Candidate order IS document order — the
   // array index doubles as the document-order rank, and a kept node's children
   // attach to it (or to its nearest kept ancestor when it was filtered).
@@ -444,6 +350,14 @@ function buildDistilled(
     return true;
   }
 
+  /** Everything a simple cell says: its name, then text its name leaves out. */
+  function cellText(idx: number): string {
+    const inner = (childrenOf.get(idx) ?? []).map(cellText);
+    return [candidates[idx]!.node.name?.trim() ?? "", ...inner]
+      .filter(Boolean)
+      .join(" ");
+  }
+
   function build(idx: number, isRoot: boolean): PrunedNode {
     const c = candidates[idx]!;
     const node: PrunedNode = {
@@ -451,6 +365,7 @@ function buildDistilled(
       role: c.node.role,
     };
     if (c.node.name?.trim()) node.name = c.node.name.trim();
+    if (c.node.block) node.block = c.node.block;
     if (c.node.value) node.value = c.node.value;
     if (c.node.checked !== undefined) node.checked = c.node.checked;
     if (c.node.selected !== undefined) node.selected = c.node.selected;
@@ -478,9 +393,7 @@ function buildDistilled(
     // expanded so those controls keep targetable refs. The pruned ROOT never
     // collapses: `scope:"<rowRef>"` must always recover the cell refs.
     if (!isRoot && c.node.role === "row" && children.every(isSimpleCell)) {
-      node.values = children.map(
-        (i) => candidates[i]!.node.name?.trim() ?? "",
-      );
+      node.values = children.map(cellText);
       dropNameRestatedByValues(node);
       return node;
     }
@@ -524,8 +437,7 @@ function buildDistilled(
 
   // Pass 3: lossless distillation — merges/unwraps redundant structure. Never
   // removes a fact-bearing node (see distill.ts's hard safety rule).
-  tree = distill(tree);
-  return { tree, count: countNodes(tree) };
+  return distill(tree);
 }
 
 /**
@@ -592,6 +504,17 @@ function collect(
 
   let idx = parentIdx;
   if (keep) {
+    // Prose split by inline markup (`a <b>b</b> c`) arrives as neighbouring
+    // text nodes of one block: rejoin it under the first fragment's ref.
+    const prev = candidates[candidates.length - 1];
+    if (
+      node.block !== undefined &&
+      prev?.node.block === node.block &&
+      prev.parentIdx === parentIdx
+    ) {
+      prev.node = { ...prev.node, name: `${prev.node.name}${node.name}` };
+      return;
+    }
     idx = candidates.length;
     candidates.push({ node, parentIdx });
   }
@@ -599,48 +522,8 @@ function collect(
 }
 
 /** Count candidate-derived nodes (the synthetic "0" sentinel is not counted). */
-function countNodes(tree: PrunedNode): number {
+export function countNodes(tree: PrunedNode): number {
   let n = tree.ref === "0" ? 0 : 1;
   if (tree.children) for (const c of tree.children) n += countNodes(c);
   return n;
-}
-
-/**
- * Document-order prefix cut: keep the first `limit` nodes in preorder (the
- * synthetic "0" sentinel is free). A preorder prefix always contains every kept
- * node's ancestors, so the result is a well-formed tree. Returns the ref of the
- * first omitted node so the caller's notice can name the exact cut point.
- */
-function capToPrefix(
-  tree: PrunedNode,
-  limit: number,
-): { tree: PrunedNode; firstOmittedRef?: string } {
-  let remaining = limit;
-  let firstOmittedRef: string | undefined;
-
-  function walk(node: PrunedNode): PrunedNode | null {
-    if (node.ref !== "0") {
-      if (remaining <= 0) {
-        if (firstOmittedRef === undefined) firstOmittedRef = node.ref;
-        return null;
-      }
-      remaining--;
-    }
-    const out: PrunedNode = { ...node };
-    delete out.children;
-    if (node.children) {
-      const kept: PrunedNode[] = [];
-      for (const child of node.children) {
-        const k = walk(child);
-        if (k) kept.push(k);
-        // Budget exhausted — the first omitted ref is recorded; every later
-        // preorder node is omitted too, so stop descending.
-        else break;
-      }
-      if (kept.length) out.children = kept;
-    }
-    return out;
-  }
-
-  return { tree: walk(tree)!, firstOmittedRef };
 }

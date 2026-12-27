@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, "..", "..");
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
-const SNIPPET = fs.readFileSync(path.join(__dirname, "capture-snippet.js"), "utf8");
+const HELPERS = fs.readFileSync(path.join(PKG_ROOT, "browser-extension", "inject", "helpers.js"), "utf8");
 
 // A diverse set of real, content-rich pages: long-form article, docs, dense
 // feed, strict-CSP app, news grid, media feed, docs SPA, e-commerce.
@@ -48,10 +48,10 @@ const flag = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1]
 const ONLY = (flag("--only", "") || "").split(",").map((s) => s.trim()).filter(Boolean);
 const SETTLE_MS = Number(flag("--settle-ms", "3000"));
 
-// The capture expression: stringify the IIFE result so browser_evaluate wraps
-// a STRING under `result` (a primitive) — deterministic to parse vs. an object
-// that the envelope would spread.
-const EXPRESSION = `JSON.stringify(${SNIPPET.trim().replace(/;?\s*$/, "")})`;
+// The extension's own walk, run in the page's main world (browser_evaluate
+// cannot reach the isolated world the extension injects it into). Returned as a
+// STRING so browser_evaluate wraps it under `result` rather than spreading it.
+const EXPRESSION = `${HELPERS}\n;JSON.stringify(__mcpA11y())`;
 
 // ── minimal newline-delimited JSON-RPC client over the bridge's stdio ──
 const child = spawn(process.execPath, [path.join(PKG_ROOT, "dist", "index.js"), "--agent", "harness-capture"], {

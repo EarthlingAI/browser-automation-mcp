@@ -32,7 +32,7 @@
  */
 
 import type { PrunedNode } from "./prune";
-import { formatNodeFields, formatNodeIdentity, quoted } from "./serialize";
+import { field, FIELD_CHARS, formatNodeFields, formatNodeIdentity } from "./serialize";
 import { compareRefs } from "./ref";
 
 /** Flatten a pruned tree to ref → node, skipping the synthetic root ("0"). */
@@ -43,7 +43,25 @@ function flattenByRef(node: PrunedNode, map: Map<string, PrunedNode>): void {
 
 /** Render an optional string field for a transition (undefined → "(none)"). */
 function fmtStr(v: string | undefined): string {
-  return v === undefined ? "(none)" : `"${quoted(v)}"`;
+  return v === undefined ? "(none)" : field(v);
+}
+
+/** Text kept before the first difference between two long strings. */
+const CHANGE_LEAD = 40;
+
+/**
+ * `old → new` for a text field. Two long texts are shown from just before they
+ * first differ: cut from the start, both sides could read the same.
+ */
+function fmtChange(prev: string | undefined, next: string | undefined): string {
+  if (prev && next && Math.max(prev.length, next.length) > FIELD_CHARS) {
+    let at = 0;
+    while (at < prev.length && prev[at] === next[at]) at++;
+    const start = at - CHANGE_LEAD;
+    if (start > 0)
+      return `${field(`…${prev.slice(start)}`)} → ${field(`…${next.slice(start)}`)}`;
+  }
+  return `${fmtStr(prev)} → ${fmtStr(next)}`;
 }
 
 /** Render a flag/level field for a transition (booleans, "mixed", numbers, bare). */
@@ -60,7 +78,7 @@ function valuesEqual(a?: string[], b?: string[]): boolean {
 
 function fmtValues(v?: string[]): string {
   if (!v || !v.length) return "(none)";
-  return v.map((x) => `"${quoted(x)}"`).join(", ");
+  return v.map((x) => field(x)).join(", ");
 }
 
 /**
@@ -70,16 +88,16 @@ function fmtValues(v?: string[]): string {
  * booleans so an undefined↔false jitter isn't reported as a change; checked
  * keeps its raw tri-state ("mixed" is meaningful). Structural change (gained/lost children)
  * surfaces as the children's own added/removed lines, not here. `rowsShown` is
- * deliberately NOT diff-tracked — it's a rendering annotation of the cap
- * ladder, and row add/remove lines already convey row churn.
+ * deliberately NOT diff-tracked — it's a rendering annotation, and row
+ * add/remove lines already convey row churn.
  */
 function describeChanges(prev: PrunedNode, next: PrunedNode): string[] {
   const out: string[] = [];
   if (prev.role !== next.role) out.push(`role: ${prev.role} → ${next.role}`);
   if (prev.name !== next.name)
-    out.push(`name: ${fmtStr(prev.name)} → ${fmtStr(next.name)}`);
+    out.push(`name: ${fmtChange(prev.name, next.name)}`);
   if (prev.value !== next.value)
-    out.push(`value: ${fmtStr(prev.value)} → ${fmtStr(next.value)}`);
+    out.push(`value: ${fmtChange(prev.value, next.value)}`);
   if (prev.checked !== next.checked)
     out.push(`checked: ${fmtFlag(prev.checked)} → ${fmtFlag(next.checked)}`);
   if (Boolean(prev.selected) !== Boolean(next.selected))
@@ -104,6 +122,19 @@ function describeChanges(prev: PrunedNode, next: PrunedNode): string[] {
 // to satisfy the optional-field type.
 const byRef = (a: PrunedNode, b: PrunedNode): number =>
   compareRefs(a.ref ?? "", b.ref ?? "");
+
+/** The first node, in page order, that `prev` did not have. */
+export function firstAddedRef(
+  prev: PrunedNode,
+  next: PrunedNode,
+): string | undefined {
+  const before = new Map<string, PrunedNode>();
+  const after = new Map<string, PrunedNode>();
+  flattenByRef(prev, before);
+  flattenByRef(next, after);
+  for (const ref of after.keys()) if (!before.has(ref)) return ref;
+  return undefined;
+}
 
 /**
  * Serialize the delta between two pruned trees of the same tab to the compact

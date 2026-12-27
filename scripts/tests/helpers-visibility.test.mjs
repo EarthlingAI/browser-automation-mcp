@@ -22,6 +22,7 @@ function walk(body) {
   const view = { getComputedStyle: (el) => el.style };
   const adopt = (spec) => {
     const el = Object.assign(new Element(), {
+      nodeType: 1,
       tagName: spec.tag || "DIV",
       style: {
         visibility: "visible",
@@ -50,7 +51,7 @@ function walk(body) {
         return spec.animations || [];
       },
     });
-    el.children = (spec.children || []).map(adopt);
+    el.children = el.childNodes = (spec.children || []).map(adopt);
     el.childElementCount = el.children.length;
     return el;
   };

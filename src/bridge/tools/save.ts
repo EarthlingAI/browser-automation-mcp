@@ -333,7 +333,7 @@ export const saveTreeToPathSchema = booleanOrPath()
     },
   )
   .describe(
-    "Write the FULL UNCAPPED outline of this snapshot to a text file — no 'limit', no viewport " +
+    "Write the FULL UNCAPPED outline of this snapshot to a text file — no 'maxChars', no viewport " +
       "scoping (honours 'scope' if passed) — and return its path as `treeSavedTo`. The escape hatch " +
       "for pages too big to inline: read the file, then act on any [ref=N] it contains (file-sourced " +
       "refs resolve like any other). false (default) — no file. true — auto-pick " +

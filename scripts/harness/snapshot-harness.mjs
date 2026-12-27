@@ -8,21 +8,17 @@
  * prune is deterministic over them — so comparing a saved baseline against the
  * current build flags any element the new pipeline silently drops.
  *
- * ── Capturing fixtures (one-time, agent-driven; needs the extension connected)
- *   For each target site (aim for 6-8 diverse pages — long-form article, docs
- *   SPA, data/news grid, dense feed, strict-CSP app, cookie-wall, e-commerce):
- *     1. browser_navigate to the URL; let it settle.
- *     2. browser_evaluate with the full contents of `capture-snippet.js` as the
- *        expression (returns the RawNode root by value).
- *     3. Write scripts/harness/fixtures/<name>.json:
- *          { "url": "...", "title": "...", "capturedAt": "<ISO>", "rawTree": <result> }
- *   Fixtures are tracked (a fresh clone needs them to run the harness).
+ * ── Capturing fixtures
+ *   capture-fixtures.mjs writes fixtures/<name>.json as
+ *     { "url": "...", "title": "...", "capturedAt": "<ISO>", "rawTree": <root> }
+ *   Fixtures are tracked (a fresh clone needs them to run the harness). Those
+ *   captured before HELPERS_VERSION 17 hold no text nodes.
  *
  * ── Running (from the package root, after `npm run build`)
  *   node scripts/harness/snapshot-harness.mjs                 # report (default)
  *   node scripts/harness/snapshot-harness.mjs --save-baseline # freeze current output
  *   node scripts/harness/snapshot-harness.mjs --compare       # diff vs baseline
- *   Optional: --opts '{"detail":"full","limit":2000}'         # override prune opts
+ *   Optional: --opts '{"detail":"full"}'                      # override prune opts
  *             --fixtures-dir <dir>  --baseline-dir <dir>
  *
  * Workflow for the pruning flip (CP4):
@@ -138,8 +134,8 @@ function analyze(fx) {
 function report(fixtures) {
   console.log(`[harness] report — ${fixtures.length} fixture(s), opts=${JSON.stringify(PRUNE_OPTS)}\n`);
   const pad = (s, n) => String(s).padEnd(n);
-  console.log(pad("fixture", 24), pad("kept", 6), pad("candidates", 11), pad("fallback", 9), pad("json-bytes", 11), pad("text-bytes", 11), "saved");
-  console.log("-".repeat(86));
+  console.log(pad("fixture", 24), pad("kept", 6), pad("candidates", 11), pad("json-bytes", 11), pad("text-bytes", 11), "saved");
+  console.log("-".repeat(77));
   let totJson = 0;
   let totText = 0;
   for (const fx of fixtures) {
@@ -151,15 +147,14 @@ function report(fixtures) {
       pad(fx.name, 24),
       pad(a.inventory.length, 6),
       pad(a.meta.total_candidates ?? "?", 11),
-      pad(a.meta.viewport_fallback ? "YES" : "-", 9),
       pad(a.jsonSize, 11),
       pad(a.textSize, 11),
       saved,
     );
   }
-  console.log("-".repeat(86));
+  console.log("-".repeat(77));
   const totSaved = totJson ? `${Math.round((1 - totText / totJson) * 100)}%` : "-";
-  console.log(pad("TOTAL", 24), pad("", 6), pad("", 11), pad("", 9), pad(totJson, 11), pad(totText, 11), totSaved);
+  console.log(pad("TOTAL", 24), pad("", 6), pad("", 11), pad(totJson, 11), pad(totText, 11), totSaved);
 }
 
 function saveBaseline(fixtures) {
