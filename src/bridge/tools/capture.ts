@@ -429,7 +429,10 @@ export async function runUnifiedCapture(
         snapMeta.matches = shown.matches;
         notes.push(
           `${shown.matches} ${shown.matches === 1 ? "node contains" : "nodes contain"} ${field(opts.find!, LABEL_CHARS)}` +
-            (shown.matches
+            (shown.resumed
+              ? ` from ref ${from} on, after the rest of what surrounds the match just before it`
+              : "") +
+            (shown.matches || shown.resumed
               ? `, shown with neighbours. Read on from any ref with from:"<ref>"`
               : `. Try fewer words: text split by a link, drawn as an image or not yet loaded does not match`),
         );

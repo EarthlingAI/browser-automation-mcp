@@ -107,6 +107,40 @@ test("a find with more matches than fit continues from the first left out", () =
   assert.ok(next.matches < 30, "counts from where it continues");
 });
 
+test("a find cut between a match and its neighbours continues with those neighbours", () => {
+  const tree = {
+    ref: "r",
+    role: "WebArea",
+    children: [
+      { ref: "a", role: "text", name: "before" },
+      { ref: "label", role: "text", name: "Total due" },
+      { ref: "value", role: "textbox", value: "4".repeat(300) },
+      { ref: "after", role: "text", name: "per month" },
+      ...Array.from({ length: 9 }, (_, i) => ({ ref: `x${i}`, role: "text", name: `other ${i}` })),
+    ],
+  };
+  const first = windowTree(tree, { maxChars: 330, find: "total due" });
+  assert.equal(first.truncated.continue_from, "value");
+  const next = windowTree(tree, { maxChars: 400, find: "total due", from: "value" });
+  assert.deepEqual(refs(next.tree), ["r", "value", "after"]);
+  assert.equal(next.matches, 0, "the match itself was in the part before");
+  assert.equal(next.resumed, true);
+});
+
+test("following a find to its end shows all of it once, whatever the budget", () => {
+  const all = refs(windowTree(page(), { maxChars: 100_000, find: "-5" }).tree).filter((r) => r[0] === "p");
+  for (const maxChars of [90, 150, 200, 300]) {
+    const seen = [];
+    let from;
+    do {
+      const out = windowTree(page(), { maxChars, find: "-5", from });
+      seen.push(...refs(out.tree).filter((r) => r[0] === "p"));
+      from = out.truncated?.continue_from;
+    } while (from);
+    assert.deepEqual(seen, all, `maxChars ${maxChars}`);
+  }
+});
+
 test("a table says how many of its rows are shown; a nested table's rows are its own", () => {
   const rows = (prefix, n) =>
     Array.from({ length: n }, (_, i) => ({

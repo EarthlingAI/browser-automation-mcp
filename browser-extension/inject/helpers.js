@@ -338,7 +338,10 @@
     const value = valueOf(el);
     const stamp = watching ? noteText(el) : null;
     const outerFields = fields;
-    if (isUnread(el)) fields = [];
+    if (isUnread(el)) {
+      leaveOut(el);
+      fields = [];
+    }
     const field = stamp ? { parts: [], hidden: false } : null;
     if (field) fields = [...fields, field];
     // A field's label never stands for its content, unless the content is what
@@ -476,12 +479,13 @@
     /^(script|style|noscript|template|textarea|option|optgroup|datalist|title|desc|annotation|annotation-xml|rp)$/i;
 
   /**
-   * Leave an unseeable element out of the walk, noting on the fields around it
-   * when it holds text the user may have typed. Hidden page controls, such as a
-   * code block's copy button, are not editable and hold none.
+   * Leave an element the agent is not shown out of the text around it, noting
+   * on the fields it is in when it holds text the user may have typed. What the
+   * page itself puts there, such as a placeholder or a code block's copy button,
+   * is not editable and holds none.
    */
   function leaveOut(el) {
-    if (fields.length && !isUnread(el) && hidesTypedText(el))
+    if (fields.length && hidesTypedText(el))
       for (const f of fields) f.hidden = true;
     return null;
   }
@@ -938,21 +942,35 @@
     return !!now && editingHost(now) === editingHost(el);
   }
 
-  /** Select all of `el` in its own document, or put the caret at its end. */
+  /**
+   * Select all of `el` in its own document, or put the caret at its end. False
+   * when the selection is anything else, for what is typed next replaces it.
+   */
   function selectIn(el, toEnd) {
-    const doc = el.ownerDocument;
-    const sel = doc.defaultView.getSelection();
-    const range = doc.createRange();
-    range.selectNodeContents(el);
-    if (toEnd) range.collapse(false);
-    sel.removeAllRanges();
-    sel.addRange(range);
+    try {
+      const doc = el.ownerDocument;
+      const sel = doc.defaultView.getSelection();
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      if (toEnd) range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const now = sel.getRangeAt(0);
+      return (
+        el.contains(now.startContainer) &&
+        el.contains(now.endContainer) &&
+        (!toEnd || now.collapsed)
+      );
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Focus the field a shared page's type goes to, and refuse a replace if that
    * brought in text it did not hold before, as a page restoring a draft does.
-   * Text that goes again with the focus is only a hint, such as a date's mask.
+   * Even where that text goes again with the focus: a date's mask does so too,
+   * but nothing tells the two apart.
    */
   function takeField(el, saved, opts) {
     const host = editingHost(el);
@@ -962,18 +980,15 @@
     if (opts.append || !addsText(before, allText(host)) || !holdsUnseenText(host, opts.seen))
       return null;
     restoreFocus(saved);
-    if (saved && allText(host) === before) {
-      focusField(el);
-      return null;
-    }
     return { refuse: "user_text_unseen", ref: idFor(host) };
   }
 
-  /** Is there text in `now` that was not in `before`, reformatting aside? */
+  /** Is there text in `now` that was not in `before`? */
   function addsText(before, now) {
-    const bare = (s) => s.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
-    const form = bare(now) ? bare : squash;
-    return !form(before).includes(form(now));
+    const was = squash(before);
+    const is = squash(now);
+    // An amount often loses its separators while it is edited.
+    return !was.includes(is) && !was.replace(/,/g, "").includes(is);
   }
 
   /** A refusal for typing into `el`, given the user's focus `uf`, or null. */
@@ -1170,16 +1185,18 @@
     } else {
       // The caret is placed outright: focusing an editor (Lexical) puts its own
       // remembered selection back, which may be anywhere in the text.
-      try {
-        selectIn(el, opts.append);
-      } catch {}
+      const placed = selectIn(el, opts.append);
       // For contenteditable, use insertText execCommand when available so frameworks (React, Lexical)
       // see real beforeinput/input events with proper InputEvent.data. Falls back to textContent.
-      // It types wherever its document's focus is, so only once that is here.
+      // It types over whatever is selected where its document's focus is, so
+      // only once both are here.
       const ok =
+        placed &&
         hasFocus(el) &&
         el.ownerDocument.execCommand?.("insertText", false, opts.text);
-      if (!ok) el.textContent = (opts.append ? el.textContent : "") + opts.text;
+      // An append only adds: what the editor holds may include whole fields.
+      if (!ok && opts.append) el.append(opts.text);
+      else if (!ok) el.textContent = opts.text;
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1230,8 +1247,12 @@
       return {
         error: `ref ${opts.ref} did not take focus, so nothing was typed. It may be disabled, or the page moved focus to another field: take a snapshot to see where to type.`,
       };
-    if (!hasValue) selectIn(el, opts.append);
-    else if (!opts.append) el.select?.();
+    if (!hasValue) {
+      if (!selectIn(el, opts.append))
+        return {
+          error: `the page would not let the cursor be placed in ref ${opts.ref}, so nothing was typed. Try again without trusted.`,
+        };
+    } else if (!opts.append) el.select?.();
     else {
       try {
         el.setSelectionRange?.(el.value.length, el.value.length);

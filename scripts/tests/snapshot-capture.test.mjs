@@ -536,6 +536,25 @@ test("find reports its match count and says so when there is none", async () => 
   assert.match(miss.payload.tree, /^NOTE: 0 nodes contain "absent"/);
 });
 
+test("following a find's NOTE brings the value its part had no room for", async () => {
+  const value = `${"9".repeat(890)}END`;
+  const make = (id, name, extra = {}) => ({
+    nodeId: id, role: "text", name, depth: 1, inViewport: true, children: [], ...extra,
+  });
+  const tree = longPage([
+    make("199", "y".repeat(900)),
+    make("200", `Total due ${"z".repeat(300)}`),
+    make("201", "", { role: "textbox", value }),
+  ]);
+  const first = await capture(pageCtx(tree), { maxChars: 2000, find: "Total due" });
+  assert.match(first.payload.tree, /Continue with from:"201", the same find/);
+  assert.ok(!first.payload.tree.includes("END"));
+  const next = await capture(pageCtx(tree), { maxChars: 2000, find: "Total due", from: "201" });
+  assert.ok(next.payload.tree.includes(value));
+  assert.match(next.payload.tree, /^NOTE: 0 nodes contain "Total due" from ref 201 on, after the rest/);
+  assert.ok(!next.payload.tree.includes("Try fewer words"));
+});
+
 test("a from ref that left the page is an error naming the way back", async () => {
   await assert.rejects(
     capture(pageCtx(longPage()), { from: "999" }),

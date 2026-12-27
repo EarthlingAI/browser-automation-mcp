@@ -34,6 +34,8 @@ export interface Windowed {
   truncated?: PruneMeta["truncated"];
   /** Set with `find`: how many nodes match, from `from` onward. */
   matches?: number;
+  /** The first nodes shown are neighbours of a match before `from`. */
+  resumed?: boolean;
   /** The ref whose own text had to be cut to fit the budget. */
   cut?: string;
   /** Ancestors left out because the budget could not hold them all. */
@@ -77,12 +79,16 @@ export function windowTree(
 
   let wanted: number[] = [];
   let matches: number | undefined;
+  let resumed = false;
   if (opts.find) {
     const needle = normalise(opts.find);
     const hits: number[] = [];
-    for (let i = start; i < entries.length; i++)
+    // A match just before `from` still has neighbours after it: a part can end
+    // between a label and its value.
+    for (let i = Math.max(0, start - FIND_NEIGHBOURS); i < entries.length; i++)
       if (textOf(entries[i]!.node).includes(needle)) hits.push(i);
-    matches = hits.length;
+    matches = hits.filter((i) => i >= start).length;
+    resumed = matches < hits.length;
     const near = new Set<number>();
     for (const hit of hits)
       for (let i = hit - FIND_NEIGHBOURS; i <= hit + FIND_NEIGHBOURS; i++)
@@ -177,11 +183,12 @@ export function windowTree(
   }
 
   if (shown.size === entries.length && !limits.size)
-    return { tree: root, matches };
+    return { tree: root, matches, ...(resumed ? { resumed } : {}) };
   const tree = rebuild(entries, shown, limits);
   return {
     tree,
     matches,
+    ...(resumed ? { resumed } : {}),
     ...(cut ? { cut } : {}),
     ...(skipped.size ? { skipped: skipped.size } : {}),
     ...(stopped >= 0

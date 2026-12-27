@@ -331,12 +331,6 @@ test("text a page brings back when the field is focused is not replaced unseen",
   await assert.rejects(s.replace(s.page.refs.B), UNSEEN);
   assert.equal(s.page.B.value, "restored draft");
   assert.equal(s.page.doc.activeElement, s.page.A);
-  await s.look();
-  s.page.B.focus = function () {
-    focus.call(this);
-    this.value = "restored-draft"; // the same text, formatted for editing
-  };
-  await s.replace(s.page.refs.B);
 });
 
 test("a hidden page control in an editor holds no typed text; a hidden field does", async () => {
@@ -354,22 +348,95 @@ test("an editor's text that equals its label is printed as its text", async () =
   await s.replace(s.page.refs.E);
 });
 
-test("a mask a field shows only while focused does not stop a replace", async () => {
+test("a draft that shows only while its field is focused is not replaced", async () => {
+  for (const draft of ["user draft", "👍", "- 5"]) {
+    const s = shared();
+    s.page.B.value = "5";
+    await s.look();
+    s.page.userFocuses(s.page.A);
+    const { focus } = s.page.B;
+    s.page.B.focus = function () {
+      focus.call(this);
+      this.value = draft;
+    };
+    s.page.A.focus = function () {
+      focus.call(this);
+      s.page.B.value = "5";
+    };
+    await assert.rejects(s.replace(s.page.refs.B), UNSEEN, draft);
+    assert.equal(s.page.B.value, "5");
+    assert.equal(s.page.doc.activeElement, s.page.A);
+  }
+});
+
+test("an amount that drops its separators while edited can be replaced", async () => {
   const s = shared();
+  s.page.B.value = "$1,000.00";
   await s.look();
-  s.page.userFocuses(s.page.A);
   const { focus } = s.page.B;
   s.page.B.focus = function () {
     focus.call(this);
-    this.value ||= "dd/mm/yyyy";
+    this.value = "1000.00";
   };
-  s.page.A.focus = function () {
-    focus.call(this);
-    if (s.page.B.value === "dd/mm/yyyy") s.page.B.value = "";
+  await s.replace(s.page.refs.B, "2");
+  assert.equal(s.page.B.value, "2");
+});
+
+test("a filled field the page marks aria-hidden or inert keeps its editor from being replaced", async () => {
+  for (const attrs of [{ "aria-hidden": "true" }, { inert: "" }]) {
+    const field = { type: "text", value: "typed" };
+    const s = await editorWith("INPUT", attrs, "", field);
+    await s.look({ scope: s.ref, detail: "full" });
+    await assert.rejects(s.replace(s.ref), UNSEEN, "the field itself");
+    assert.equal(s.el.value, "typed");
+    const inner = { ...field, tagName: "INPUT", nodeType: 1, isContentEditable: false };
+    const around = await editorWith("SPAN", attrs, "", {
+      querySelectorAll: (sel) => (sel.includes("input") ? [inner] : []),
+    });
+    await assert.rejects(around.replace(around.ref), UNSEEN, "a field within");
+    inner.value = "";
+    await around.look();
+    await around.replace(around.ref);
+  }
+});
+
+test("an append never rewrites the editor, whatever stops the browser's own typing", () => {
+  const stops = {
+    "no focus": (p) => (p.E.focus = () => {}),
+    "no execCommand": (p) => (p.doc.execCommand = () => false),
+    "selection throws": (p) =>
+      (p.doc.createRange = () => {
+        throw new Error("no range");
+      }),
+    "selection ignored": (p) => {
+      const all = p.doc.createRange();
+      all.selectNodeContents(p.E);
+      p.doc.defaultView.getSelection = () => ({
+        rangeCount: 1,
+        getRangeAt: () => all,
+        removeAllRanges() {},
+        addRange() {},
+      });
+    },
   };
-  await s.replace(s.page.refs.B, "01/02/2027");
-  assert.equal(s.page.B.value, "01/02/2027");
-  assert.equal(s.page.doc.activeElement, s.page.A);
+  for (const [name, stop] of Object.entries(stops)) {
+    const { page } = shared({ paragraphs: ["one"] });
+    const inner = page.addToEditor(0, "INPUT", {}, "", { type: "text", value: "user text" });
+    let typedOver = false;
+    page.doc.execCommand = () => (typedOver = true);
+    stop(page);
+    const [p] = page.E.childNodes;
+    const opts = { ref: page.refs.E, append: true, shared: { viewed: true } };
+    if (name !== "no execCommand") {
+      assert.match(page.act("focus_ref", opts).error, /nothing was typed/, `trusted: ${name}`);
+    }
+    page.act("shared_end", {});
+    page.act("type", { ...opts, text: "agent" });
+    assert.equal(typedOver, false, name);
+    assert.equal(page.E.childNodes[0], p, name);
+    assert.ok(p.childNodes.includes(inner), name);
+    assert.match(page.E.textContent, /agent$/, name);
+  }
 });
 
 test("adding text to an editor does not make a field in it the agent's own", async () => {

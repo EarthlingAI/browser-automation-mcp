@@ -28,9 +28,29 @@ export function makePage({ paragraphs } = {}) {
   class MouseEvent extends Event {}
   const style = { visibility: "visible", display: "block", position: "static", opacity: "1" };
   const listeners = {};
+  let ranges = [];
+  const selection = {
+    get rangeCount() {
+      return ranges.length;
+    },
+    getRangeAt: (i) => ranges[i],
+    removeAllRanges: () => (ranges = []),
+    addRange: (range) => (ranges = [range]),
+  };
   const doc = {
     title: "fake",
-    defaultView: { getComputedStyle: (el) => ({ ...style, ...el.style }) },
+    defaultView: {
+      getComputedStyle: (el) => ({ ...style, ...el.style }),
+      getSelection: () => selection,
+    },
+    createRange: () => ({
+      selectNodeContents(el) {
+        Object.assign(this, { startContainer: el, endContainer: el, collapsed: false });
+      },
+      collapse() {
+        this.collapsed = true;
+      },
+    }),
     elementFromPoint: () => null,
     activeElement: null,
     addEventListener(type, fn) {
@@ -73,6 +93,10 @@ export function makePage({ paragraphs } = {}) {
         if (prev && prev !== body) log.push(`blur ${prev.label}`);
         doc.activeElement = this;
         log.push(`focus ${this.label}`);
+      },
+      append(data) {
+        const text = { nodeType: 3, data, textContent: data, isConnected: true, parentElement: this };
+        this.childNodes = [...this.childNodes, text];
       },
       blur() {
         if (doc.activeElement !== this) return;
