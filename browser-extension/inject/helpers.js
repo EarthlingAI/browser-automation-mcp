@@ -87,8 +87,9 @@
   ]);
 
   function roleOf(el) {
-    const explicit = el.getAttribute?.("role");
-    if (explicit) return explicit.toLowerCase();
+    // The first role listed, bounded: the page chooses this text.
+    const explicit = el.getAttribute?.("role")?.trim().split(/\s+/)[0];
+    if (explicit) return explicit.slice(0, 40).toLowerCase();
     // A row-scoped TH is the row's header, not a column header — the a11y spec
     // maps <th scope="row"> to rowheader, and the pruner's row-collapse keeps
     // it in the same values: list as the row's data cells.
@@ -145,7 +146,8 @@
     // A wrapper takes its content's text only where the role is named that way,
     // and only while it is label-sized. Every other wrapper stays nameless,
     // because walkA11y reports the text inside it as nodes of its own.
-    const txt = (el.textContent || "").trim();
+    // A body that is an editor is named by its page, never by its own text.
+    const txt = el.tagName === "BODY" ? "" : (el.textContent || "").trim();
     if (!txt || el.childElementCount === 0) return txt;
     return txt.length <= MAX_CONTAINER_NAME_LENGTH &&
       NAME_FROM_CONTENT_RE.test(roleOf(el) || "")
@@ -153,7 +155,9 @@
       : "";
   }
 
-  const squash = (s) => s.replace(/\s+/g, "").toLowerCase();
+  // Zero-width characters too: editors leave them where the caret can stand.
+  const squash = (s) =>
+    s.replace(/[\s\u200b-\u200d\u2060]+/g, "").toLowerCase();
 
   // The text an element's name already tells the agent, squashed, or null when
   // the name leaves its content unsaid. Text nodes below it are reported only
@@ -303,14 +307,15 @@
    *   the element's OWN document's viewport, so inside a same-origin child frame
    *   we add the frame's content-box origin (in top coords) to lift descendant
    *   rects to top-viewport space. Shadow roots add nothing (same document).
-   * @param {{said:string|null, block:string|undefined}} [text]
-   *   What an ancestor's name already says, and the id of the nearest block
-   *   box: text sharing a block is one run of prose, which the pruner joins.
+   * @param {{label:Part|null, block:string|undefined}} [text]
+   *   The nearest ancestor whose name says its content, and the id of the
+   *   nearest block box: text sharing a block is one run of prose, which the
+   *   pruner joins.
    */
   function walkA11y(el, depth, offset, text) {
     offset = offset || { dx: 0, dy: 0, frameDepth: 0 };
     const rect = el.getBoundingClientRect();
-    if (!isVisible(el, rect)) return null;
+    if (!isVisible(el, rect)) return leaveOut(el);
     const hasShadow = !!el.shadowRoot; // open shadow root only — closed is null
     const isFrame = el.tagName === "IFRAME" || el.tagName === "FRAME";
     // A truly geometric-zero LEAF is hidden — drop. But a zero-rect element
@@ -325,13 +330,25 @@
       !isFrame &&
       style.display !== "contents" // no box of its own, but its text has one
     )
-      return null;
+      return leaveOut(el);
     const role = roleOf(el);
     const name = role ? nameOf(el) : "";
     const nodeId = idFor(el);
     const inline = style.display === "inline" || style.display === "contents";
+    const value = valueOf(el);
+    const stamp = watching ? noteText(el) : null;
+    const outerFields = fields;
+    if (isUnread(el)) fields = [];
+    const field = stamp ? { parts: [], hidden: false } : null;
+    if (field) fields = [...fields, field];
+    // A field's label never stands for its content, unless the content is what
+    // it is named from.
+    const own =
+      field && el.childElementCount > 0 ? null : saidByName(el, role, name);
+    const label = own === null ? null : { said: own, text: name, needed: false };
+    if (label) tell(label);
     const inner = {
-      said: saidByName(el, role, name) ?? text?.said ?? null,
+      label: label ?? (field ? null : text?.label) ?? null,
       block: inline && text?.block ? text.block : nodeId,
     };
     const absLeft = rect.left + offset.dx;
@@ -350,8 +367,10 @@
       ),
       children: [],
     };
-    const value = valueOf(el);
-    if (value !== undefined) node.value = value;
+    if (value !== undefined) {
+      node.value = value;
+      if (holdsText(el)) tell({ text: value, needed: true });
+    }
     if (el.matches?.("[disabled]")) node.disabled = true;
     if (el.tagName === "INPUT") {
       const input = /** @type {HTMLInputElement} */ (el);
@@ -419,7 +438,65 @@
     // cross-origin boundary as a leaf, or splices the frame document's subtree).
     if (isFrame)
       descendFrame(el, node, depth, offset, absLeft, absTop, role, name);
+    fields = outerFields;
+    if (field) node.userText = { stamp, text: value ?? textToShow(field) };
     return node;
+  }
+
+  /**
+   * The fields being walked, outermost first, each with the text a result must
+   * print for the agent to have seen all of it (`userText`). Composed from what
+   * the walk reports, because that is all a result can print: the page's own
+   * `innerText` also has the text of a chip reported by its label, and leaves
+   * out text that is folded away.
+   * @typedef {{text: string, needed: boolean, said?: string}} Part
+   * @type {{parts: Part[], hidden: boolean}[]}
+   */
+  let fields = [];
+
+  function tell(part) {
+    for (const f of fields) f.parts.push(part);
+  }
+
+  /** The text to print, or null when some of it is in no walk at all. */
+  function textToShow(field) {
+    if (field.hidden) return null;
+    return field.parts.map((p) => (p.needed ? p.text : "")).join("");
+  }
+
+  /** Marked by the page as not content; the pruner skips it too. */
+  function isUnread(el) {
+    return (
+      el.getAttribute?.("aria-hidden") === "true" || !!el.hasAttribute?.("inert")
+    );
+  }
+
+  // Elements whose text a page never shows as such.
+  const NEVER_SHOWN_RE =
+    /^(script|style|noscript|template|textarea|option|optgroup|datalist|title|desc|annotation|annotation-xml|rp)$/i;
+
+  /**
+   * Leave an unseeable element out of the walk, noting on the fields around it
+   * when it holds text the user may have typed. Hidden page controls, such as a
+   * code block's copy button, are not editable and hold none.
+   */
+  function leaveOut(el) {
+    if (fields.length && !isUnread(el) && hidesTypedText(el))
+      for (const f of fields) f.hidden = true;
+    return null;
+  }
+
+  function hidesTypedText(el) {
+    const within = (sel) => [el, ...(el.querySelectorAll?.(sel) ?? [])];
+    return (
+      within("input, textarea").some(
+        (f) => /^(INPUT|TEXTAREA)$/.test(f.tagName) && holdsText(f) && squash(f.value),
+      ) ||
+      (!NEVER_SHOWN_RE.test(el.tagName) &&
+        within("[contenteditable]").some(
+          (e) => e.isContentEditable && squash(e.textContent || ""),
+        ))
+    );
   }
 
   // Whitespace seen since the last text node, which the next one must keep:
@@ -440,9 +517,13 @@
           gap = true;
           continue;
         }
-        if (text.said?.includes(squash(name))) continue;
+        if (text.label?.said.includes(squash(name))) {
+          text.label.needed = true;
+          continue;
+        }
         if (gap && name[0] !== " ") name = " " + name;
         gap = false;
+        tell({ text: name, needed: true });
         // No rect: a badge on the element's own box is enough in a screenshot.
         node.children.push({
           nodeId: idFor(child),
@@ -574,10 +655,14 @@
   // does not look at `viewed`); navigation gives the page a new document and
   // this isolated world with it, so all of this state starts empty.
   //
-  // User typing is seen by capture listeners for trusted beforeinput/input
-  // outside an agent action: the field is stamped with a page-side generation;
-  // a snapshot advances the seen generation. A replace of a field stamped
-  // after the last snapshot is refused (`user_text_unseen`).
+  // Any text in a field that the agent did not put there may be the user's:
+  // they may have typed it before the page was watched, and an editor that
+  // handles a paste itself changes with no input event. So a walk stamps each
+  // field whose text is new to it, and the node carries the stamp with that
+  // text. Only the bridge knows which text it then showed the agent, so a
+  // replace names the stamps the agent has seen (`opts.seen`), and is refused
+  // (`user_text_unseen`) unless the field still holds the text of one of them.
+  // Text typed while a snapshot is on its way is safe: the field has moved on.
 
   const NON_TEXT_INPUT =
     /^(button|submit|reset|checkbox|radio|file|range|color|image|hidden)$/i;
@@ -589,12 +674,22 @@
     return !!el.isContentEditable;
   }
 
+  /** Is `el` a field whose text the user may have typed? */
+  function holdsText(el) {
+    return isEditable(el) && el.tagName !== "SELECT";
+  }
+
   /** The editing host of a node inside a contenteditable (else the element). */
   function editingHost(el) {
+    // A field inside an editor holds its own text and focus, though the browser
+    // calls it editable too.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return el;
     let cur = el;
     while (cur && cur.isContentEditable) {
       const parent = cur.parentElement;
-      if (!parent || !parent.isContentEditable) return cur;
+      // A page in design mode reports <html> editable too; no walk visits it.
+      if (!parent || !parent.isContentEditable || cur.tagName === "BODY")
+        return cur;
       cur = parent;
     }
     return el;
@@ -620,7 +715,9 @@
         if (!cd) return { el, opaque: true };
         watchDoc(cd);
         const a = cd.activeElement;
-        if (!a || a === cd.body || a === cd.documentElement) return { el: null };
+        // A body is a focus of its own only where it is itself an editor.
+        if (!a || a === cd.documentElement || (a === cd.body && !a.isContentEditable))
+          return { el: null };
         el = a;
         continue;
       }
@@ -639,7 +736,8 @@
 
   function setVirtual(el) {
     const doc = el && el.ownerDocument;
-    if (!doc || el === doc.body || el === doc.documentElement) return;
+    if (!doc || el === doc.documentElement) return;
+    if (el === doc.body && !el.isContentEditable) return;
     const ref = new WeakRef(el);
     virtualFocus.set(doc, ref);
     lastVirtual = ref;
@@ -708,9 +806,17 @@
     }
   }
 
-  let typedGen = 0; // advanced by each user input event
-  let seenGen = 0; // typedGen at the agent's last snapshot
-  const userTyped = new WeakMap(); // Element → typedGen of its last user input
+  /**
+   * What is known of the text in each field. `stamp` null: the agent wrote it.
+   * `text` null: the user has changed it since it was last read. The text stays
+   * on the page; a hash of it would take a password's out.
+   * @type {WeakMap<Element, {stamp: string|null, text: string|null}>}
+   */
+  const known = new WeakMap();
+  let stamps = 0;
+  // Counts restart with each document, so a stamp names its document too.
+  const stampPrefix = Math.random().toString(36).slice(2);
+  const newStamp = () => `${stampPrefix}:${++stamps}`;
   const watchedDocs = new WeakSet();
   let watching = false;
   let syncActing = 0; // > 0 while an agent action runs synchronously
@@ -733,7 +839,7 @@
       (el === agentTarget || agentTarget.contains(el) || el.contains(agentTarget))
     )
       return;
-    userTyped.set(el, ++typedGen);
+    known.set(el, { stamp: newStamp(), text: null });
   }
 
   // The user taking a field ends the agent's claim on it. A trusted pointer
@@ -777,20 +883,107 @@
     watchDoc(document);
   }
 
-  function typedSinceSnapshot(el) {
-    const gen = userTyped.get(editingHost(el));
-    return gen != null && gen > seenGen;
-  }
-
   function readText(el) {
     return typeof el.value === "string" ? el.value : el.textContent || "";
   }
 
+  /** All the text replacing a field would lose: fields inside an editor too. */
+  function allText(el) {
+    const text = readText(el);
+    if (typeof el.value === "string") return text;
+    const inner = Array.from(el.querySelectorAll?.("input, textarea") ?? []);
+    return [text, ...inner.map((f) => f.value)].join("\0");
+  }
+
+  /** The stamp of the text a field holds now, for a walk to report; else null. */
+  function noteText(el) {
+    if (!holdsText(el) || editingHost(el) !== el) return null;
+    const text = allText(el);
+    let k = known.get(el);
+    if (k ? k.text !== text : text.trim()) {
+      // An emptied field the user never typed in holds nothing of theirs.
+      const stamp = k?.stamp || text.trim() ? newStamp() : null;
+      known.set(el, (k = { stamp, text }));
+    }
+    return k ? k.stamp : null;
+  }
+
+  /** May the field `host` hold user text the agent was not shown? */
+  function holdsUnseenText(host, seen) {
+    if (!holdsText(host)) return false;
+    const text = allText(host);
+    const k = known.get(host);
+    if (!k?.stamp && !text.trim()) return false;
+    return !k || k.text !== text || (!!k.stamp && !seen?.includes(k.stamp));
+  }
+
+  /** After the agent replaced a field's text: what it wrote is not the user's. */
+  function noteOwnText(el, written) {
+    const host = editingHost(el);
+    const text = allText(host);
+    if (squash(text) === squash(written)) known.set(host, { stamp: null, text });
+  }
+
+  /**
+   * Focus the field to type into. Part of an editor takes no focus of its own:
+   * focusing it would leave the user's field focused, for the text to land in.
+   */
+  function focusField(el) {
+    editingHost(el).focus?.();
+  }
+
+  /** Does typing now reach `el`? */
+  function hasFocus(el) {
+    const now = deepActive(document).el;
+    return !!now && editingHost(now) === editingHost(el);
+  }
+
+  /** Select all of `el` in its own document, or put the caret at its end. */
+  function selectIn(el, toEnd) {
+    const doc = el.ownerDocument;
+    const sel = doc.defaultView.getSelection();
+    const range = doc.createRange();
+    range.selectNodeContents(el);
+    if (toEnd) range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  /**
+   * Focus the field a shared page's type goes to, and refuse a replace if that
+   * brought in text it did not hold before, as a page restoring a draft does.
+   * Text that goes again with the focus is only a hint, such as a date's mask.
+   */
+  function takeField(el, saved, opts) {
+    const host = editingHost(el);
+    const before = allText(host);
+    focusField(el);
+    setVirtual(host);
+    if (opts.append || !addsText(before, allText(host)) || !holdsUnseenText(host, opts.seen))
+      return null;
+    restoreFocus(saved);
+    if (saved && allText(host) === before) {
+      focusField(el);
+      return null;
+    }
+    return { refuse: "user_text_unseen", ref: idFor(host) };
+  }
+
+  /** Is there text in `now` that was not in `before`, reformatting aside? */
+  function addsText(before, now) {
+    const bare = (s) => s.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+    const form = bare(now) ? bare : squash;
+    return !form(before).includes(form(now));
+  }
+
   /** A refusal for typing into `el`, given the user's focus `uf`, or null. */
-  function typingRefusal(el, uf, append) {
-    if (uf && !uf.opaque && uf.el === editingHost(el))
+  function typingRefusal(el, uf, opts) {
+    const host = editingHost(el);
+    // Replacing an editor would remove a field in it that the user is in.
+    if (uf && !uf.opaque && (uf.el === host || (!opts.append && el.contains(uf.el))))
       return { refuse: "user_typing_here" };
-    if (!append && typedSinceSnapshot(el)) return { refuse: "user_text_unseen" };
+    if (!opts.append && holdsUnseenText(host, opts.seen))
+      return { refuse: "user_text_unseen", ref: idFor(host) };
     return null;
   }
 
@@ -854,6 +1047,7 @@
     // Reset the per-walk frame log; walkA11y/descendFrame append to it as the
     // tree is built across same-origin frames and cross-origin boundaries.
     frameLog = [];
+    fields = [];
     const root = /** @type {any} */ (
       walkA11y(document.body, 0) || {
         role: "WebArea",
@@ -865,6 +1059,8 @@
     );
     root.role = "WebArea";
     root.name = document.title;
+    // A frame that is one editor: its body is the field (background.js).
+    if (document.body.isContentEditable) root.editor = true;
     // Surface the frame summary so the bridge can build `meta.frames` (which
     // child frames exist and whether each was descended) with no extra hop.
     if (frameLog.length) root.frames = frameLog;
@@ -874,9 +1070,6 @@
     // bakes into both the captured bitmap and the CSS viewport identically,
     // so it drops out of the scale formula whichever hop did the resize.
     root.cssViewport = { w: window.innerWidth, h: window.innerHeight };
-    // The agent has now seen every field's text up to here (the walk is one
-    // synchronous task, so no user input can land mid-walk).
-    if (opts && opts.shared) seenGen = typedGen;
     return root;
   };
 
@@ -959,40 +1152,39 @@
     if (shared) {
       startWatching();
       const uf = shared.viewed ? userFocus() : null;
-      const refusal = typingRefusal(el, uf, opts.append);
+      const refusal = typingRefusal(el, uf, opts);
       if (refusal) return refusal;
       before = readText(el);
       if (uf) saved = saveFocus(uf);
     }
-    el.focus?.();
+    const refusal = shared ? takeField(el, saved, opts) : focusField(el);
+    if (refusal) return refusal;
     if (!opts.append) {
       if (hasValue) el.value = "";
-      else el.textContent = "";
+      // Part of an editor is typed over instead: emptied first, the browser
+      // drops the paragraph and puts the text outside it.
+      else if (el === editingHost(el)) el.textContent = "";
     }
     if (hasValue) {
       el.value = (opts.append ? el.value : "") + opts.text;
     } else {
-      // An append goes at the end: focusing an editor (Lexical) puts its own
+      // The caret is placed outright: focusing an editor (Lexical) puts its own
       // remembered selection back, which may be anywhere in the text.
-      if (opts.append) {
-        try {
-          const sel = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        } catch {}
-      }
+      try {
+        selectIn(el, opts.append);
+      } catch {}
       // For contenteditable, use insertText execCommand when available so frameworks (React, Lexical)
       // see real beforeinput/input events with proper InputEvent.data. Falls back to textContent.
-      const ok = document.execCommand?.("insertText", false, opts.text);
+      // It types wherever its document's focus is, so only once that is here.
+      const ok =
+        hasFocus(el) &&
+        el.ownerDocument.execCommand?.("insertText", false, opts.text);
       if (!ok) el.textContent = (opts.append ? el.textContent : "") + opts.text;
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
     const out = /** @type {any} */ ({ typed: opts.text });
-    if (shared) setVirtual(el);
+    if (shared && (!opts.append || !before.trim())) noteOwnText(el, opts.text);
     if (saved) {
       restoreFocus(saved);
       // The background re-reads the field after the settle: a page that
@@ -1024,26 +1216,30 @@
       inBracket = true; // shared_end, which always follows, closes it
       beganOn = deepActive(document).el;
       const uf = shared.viewed ? userFocus() : null;
-      const refusal = typingRefusal(el, uf, opts.append);
+      const refusal = typingRefusal(el, uf, opts);
       if (refusal) return refusal;
       before = readText(el);
       if (uf) pending = { saved: saveFocus(uf) };
       agentTarget = el; // its trusted input is the agent's, not the user's
-      setVirtual(el);
     }
-    el.focus?.();
-    if (hasValue) {
-      // Select-all clears on insert (!append); caret-to-end appends.
-      if (opts.append) el.setSelectionRange?.(el.value.length, el.value.length);
-      else el.select?.();
-    } else {
-      const sel = window.getSelection?.();
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        if (opts.append) range.collapse(false);
-        sel.removeAllRanges();
-        sel.addRange(range);
+    const refusal = shared ? takeField(el, pending?.saved, opts) : focusField(el);
+    if (refusal) return refusal;
+    // The insert that follows goes to whatever is focused and selected, so
+    // anything short of this field, selected as asked, has to stop here.
+    if (!hasFocus(el))
+      return {
+        error: `ref ${opts.ref} did not take focus, so nothing was typed. It may be disabled, or the page moved focus to another field: take a snapshot to see where to type.`,
+      };
+    if (!hasValue) selectIn(el, opts.append);
+    else if (!opts.append) el.select?.();
+    else {
+      try {
+        el.setSelectionRange?.(el.value.length, el.value.length);
+      } catch {
+        // Email and number fields have no caret to place.
+        return {
+          error: `trusted typing cannot append to ref ${opts.ref}, a field of type "${el.type}", so nothing was typed. Append without trusted, or type the whole value with append:false.`,
+        };
       }
     }
     const out = /** @type {any} */ ({ focused: true, editable, hasValue });
@@ -1085,6 +1281,8 @@
    * whether or not the page is still viewed.
    */
   function actSharedEnd() {
+    // A type refused before it began: whatever is focused is still the user's.
+    if (!inBracket) return { restored: false };
     const p = pending;
     const began = beganOn;
     pending = null;

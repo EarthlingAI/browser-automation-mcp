@@ -3,19 +3,25 @@
  * of a pruned tree fit a character budget, in document order.
  *
  * The budget counts outline characters because that is what a reader pays for;
- * a node count bounds nothing when one node can hold a whole file. The result
- * is a well-formed tree: every node shown is under its real ancestors. What
- * was left out is always reported, with the ref to continue from.
+ * a node count bounds nothing when one node can hold a whole file. The outline
+ * never exceeds it. The result is a well-formed tree: every node shown is
+ * under its real ancestors. What was left out is always reported, with the ref
+ * to continue from.
  */
 
 import { countNodes, countRows, type PrunedNode, type PruneMeta } from "./prune";
 import { TABLE_ROLES } from "./roles";
-import { formatNodeFields } from "./serialize";
+import {
+  FIELD_CHARS,
+  formatNodeFields,
+  LABEL_CHARS,
+  serializeTree,
+} from "./serialize";
 
 export interface WindowOptions {
-  /** Outline characters to return. The first node is shown whatever its size. */
+  /** Longest outline to return, in characters. */
   maxChars: number;
-  /** Longest single field, passed on to the serializer. */
+  /** Longest single field; the serializer must be given the same. */
   fieldChars?: number;
   /** Start at this ref instead of the top; its ancestors are shown for context. */
   from?: string;
@@ -28,12 +34,15 @@ export interface Windowed {
   truncated?: PruneMeta["truncated"];
   /** Set with `find`: how many nodes match, from `from` onward. */
   matches?: number;
+  /** The ref whose own text had to be cut to fit the budget. */
+  cut?: string;
+  /** Ancestors left out because the budget could not hold them all. */
+  skipped?: number;
 }
 
 interface Entry {
   node: PrunedNode;
   parent: number;
-  cost: number;
 }
 
 /** Nodes shown on each side of a `find` match: a label usually sits beside its value. */
@@ -47,16 +56,19 @@ export function windowTree(
   root: PrunedNode,
   opts: WindowOptions,
 ): Windowed | undefined {
+  const fieldChars = opts.fieldChars ?? FIELD_CHARS;
+  if (
+    !opts.from &&
+    !opts.find &&
+    serializeTree(root, fieldChars).length <= opts.maxChars
+  )
+    return { tree: root };
+
   const entries: Entry[] = [];
-  (function flatten(node: PrunedNode, parent: number, depth: number): void {
-    const cost =
-      depth * 2 +
-      3 +
-      formatNodeFields(node, opts.fieldChars).length +
-      (TABLE_ROLES.has(node.role) ? ROWS_NOTE_CHARS : 0);
-    const index = entries.push({ node, parent, cost }) - 1;
-    for (const child of node.children ?? []) flatten(child, index, depth + 1);
-  })(root, -1, 0);
+  (function flatten(node: PrunedNode, parent: number): void {
+    const index = entries.push({ node, parent }) - 1;
+    for (const child of node.children ?? []) flatten(child, index);
+  })(root, -1);
 
   const start = opts.from
     ? entries.findIndex((e) => e.node.ref === opts.from)
@@ -80,34 +92,103 @@ export function windowTree(
     for (let i = start; i < entries.length; i++) wanted.push(i);
   }
 
-  const shown = new Set<number>();
+  /** Characters of a node's line, with its newline. */
+  const cost = (index: number, depth: number, max: number): number => {
+    const { node } = entries[index]!;
+    return (
+      depth * 2 +
+      3 +
+      formatNodeFields(node, max).length +
+      (TABLE_ROLES.has(node.role) ? ROWS_NOTE_CHARS : 0)
+    );
+  };
+
+  const shown = new Map<number, number>(); // entry → depth it is printed at
+  const limits = new Map<number, number>(); // entry → its own field limit
+  const skipped = new Set<number>();
+  let cut: Windowed["cut"];
   let used = 0;
   let stopped = -1;
+
+  /**
+   * Show one node whatever its size, so that reading on always gets further:
+   * first shorten its ancestors, then leave out those furthest from it (the
+   * page itself stays), then cut its own text to the room that is left.
+   */
+  function squeeze(index: number, ancestors: number[]): void {
+    const contextRoom = Math.floor(opts.maxChars / 2);
+    const label = Math.min(LABEL_CHARS, fieldChars);
+    const page = ancestors[ancestors.length - 1];
+    const kept: number[] = [];
+    let context = page === undefined ? 0 : cost(page, 0, label);
+    for (const i of ancestors.slice(0, -1)) {
+      // Everything below it moves one level in.
+      const more = cost(i, 1, label) + 2 * (kept.length + 1);
+      if (context + more > contextRoom) break;
+      context += more;
+      kept.push(i);
+    }
+    for (const i of ancestors.slice(kept.length, -1)) skipped.add(i);
+    const path = [...(page === undefined ? [] : [page]), ...kept.reverse()];
+    path.forEach((i, depth) => {
+      shown.set(i, depth);
+      limits.set(i, label);
+    });
+
+    const depth = path.length;
+    const room = opts.maxChars - (context - 2 * kept.length);
+    let max = fieldChars;
+    if (cost(index, depth, max) > room) {
+      let low = 1;
+      while (low < max) {
+        const mid = Math.ceil((low + max) / 2);
+        if (cost(index, depth, mid) <= room) low = mid;
+        else max = mid - 1;
+      }
+      limits.set(index, max);
+      cut = entries[index]!.node.ref;
+    }
+    shown.set(index, depth);
+    used = opts.maxChars - room + cost(index, depth, max);
+  }
+
   for (const index of wanted) {
     const path: number[] = [];
-    for (let i = index; i >= 0 && !shown.has(i); i = entries[i]!.parent)
-      path.push(i);
-    const cost = path.reduce((sum, i) => sum + entries[i]!.cost, 0);
-    if (shown.size && used + cost > opts.maxChars) {
+    let above = index;
+    for (; above >= 0 && !shown.has(above); above = entries[above]!.parent)
+      if (!skipped.has(above)) path.push(above);
+    const base = above < 0 ? 0 : shown.get(above)! + 1;
+    const total = path.reduce(
+      (sum, i, k) => sum + cost(i, base + path.length - 1 - k, fieldChars),
+      0,
+    );
+    if (used + total <= opts.maxChars) {
+      used += total;
+      path.forEach((i, k) => shown.set(i, base + path.length - 1 - k));
+    } else if (shown.size) {
       stopped = index;
       break;
-    }
-    used += cost;
-    for (const i of path) shown.add(i);
+    } else squeeze(index, path.slice(1));
   }
-  shown.add(0); // no match, or the page title above a `find` result
+  if (!shown.has(0)) {
+    // No match: the page line alone.
+    shown.set(0, 0);
+    limits.set(0, Math.min(LABEL_CHARS, fieldChars));
+  }
 
-  if (shown.size === entries.length) return { tree: root, matches };
-  const total = countNodes(root);
-  const tree = rebuild(entries, shown);
+  if (shown.size === entries.length && !limits.size)
+    return { tree: root, matches };
+  const tree = rebuild(entries, shown, limits);
   return {
     tree,
     matches,
+    ...(cut ? { cut } : {}),
+    ...(skipped.size ? { skipped: skipped.size } : {}),
     ...(stopped >= 0
       ? {
           truncated: {
             shown: countNodes(tree),
-            total,
+            total: countNodes(root),
             continue_from: entries[stopped]!.node.ref,
           },
         }
@@ -116,13 +197,21 @@ export function windowTree(
 }
 
 /** Copy the chosen nodes into a tree; a table that lost rows says so. */
-function rebuild(entries: Entry[], shown: Set<number>): PrunedNode {
+function rebuild(
+  entries: Entry[],
+  shown: Map<number, number>,
+  limits: Map<number, number>,
+): PrunedNode {
   const copies = new Map<number, PrunedNode>();
-  for (const i of [...shown].sort((a, b) => a - b)) {
-    const { node, parent } = entries[i]!;
+  for (const i of [...shown.keys()].sort((a, b) => a - b)) {
+    const { node } = entries[i]!;
     const copy: PrunedNode = { ...node };
     delete copy.children;
+    const limit = limits.get(i);
+    if (limit !== undefined) copy.fieldChars = limit;
     copies.set(i, copy);
+    let parent = entries[i]!.parent;
+    while (parent >= 0 && !copies.has(parent)) parent = entries[parent]!.parent;
     if (parent >= 0) (copies.get(parent)!.children ??= []).push(copy);
   }
   for (const [i, copy] of copies) {

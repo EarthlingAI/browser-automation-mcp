@@ -28,6 +28,9 @@ export interface SnapshotParams {
  * the reader's context.
  */
 export const DEFAULT_MAX_CHARS = 25_000;
+/** The most outline one snapshot can be asked for. */
+export const MIN_CHARS_LIMIT = 2_000;
+export const MAX_CHARS_LIMIT = 100_000;
 
 export const DEFAULT_SNAPSHOT_PARAMS: SnapshotParams = {
   detail: "standard",
@@ -74,6 +77,12 @@ export class BridgeSession {
    * nearby-refs error listing.
    */
   refRegistry: Map<string, RefMeta> = new Map();
+  /**
+   * Field ref → the stamp of the user's text there that this session has been
+   * shown in full (snapshot/seen.ts). A `type` that replaces text carries them.
+   * Kept per session: another agent on the same page has not seen what we have.
+   */
+  seenUserText: Map<string, string> = new Map();
   /**
    * Flipped to false after a successful snapshot and back to true after any
    * mutating action. It no longer invalidates refs wholesale (refs are stable

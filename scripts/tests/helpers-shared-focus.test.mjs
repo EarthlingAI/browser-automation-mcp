@@ -7,172 +7,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
-import { fileURLToPath } from "node:url";
-
-const HELPERS = fs.readFileSync(
-  fileURLToPath(new URL("../../browser-extension/inject/helpers.js", import.meta.url)),
-  "utf8",
-);
+import { makePage } from "./fake-page.mjs";
 
 const VIEWED = { shared: { viewed: true } };
 const UNVIEWED = { shared: { viewed: false } };
-
-/** A page with three text fields (A, B, C) and the helpers loaded on it. */
-function makePage() {
-  const log = [];
-  class Element {}
-  class Event {
-    constructor(type, init = {}) {
-      this.type = type;
-      Object.assign(this, init);
-    }
-  }
-  class KeyboardEvent extends Event {}
-  class MouseEvent extends Event {}
-  const style = { visibility: "visible", display: "block", position: "static", opacity: "1" };
-  const listeners = {};
-  const doc = {
-    title: "fake",
-    defaultView: { getComputedStyle: () => style },
-    elementFromPoint: () => null,
-    activeElement: null,
-    addEventListener(type, fn) {
-      (listeners[type] ??= []).push(fn);
-    },
-  };
-  let body;
-  const make = (tag, label, extra = {}) =>
-    Object.assign(new Element(), {
-      nodeType: 1,
-      tagName: tag,
-      label,
-      attrs: { "aria-label": label },
-      isConnected: true,
-      isContentEditable: false,
-      shadowRoot: null,
-      parentElement: null,
-      children: [],
-      childNodes: [],
-      childElementCount: 0,
-      textContent: "",
-      ownerDocument: doc,
-      hooks: {},
-      getAttribute(n) {
-        return this.attrs[n] ?? null;
-      },
-      hasAttribute(n) {
-        return n in this.attrs;
-      },
-      matches: () => false,
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
-      getAnimations: () => [],
-      querySelector: () => null,
-      contains(o) {
-        return o === this;
-      },
-      focus() {
-        const prev = doc.activeElement;
-        if (prev === this) return;
-        if (prev && prev !== body) log.push(`blur ${prev.label}`);
-        doc.activeElement = this;
-        log.push(`focus ${this.label}`);
-      },
-      blur() {
-        if (doc.activeElement !== this) return;
-        doc.activeElement = body;
-        log.push(`blur ${this.label}`);
-      },
-      dispatchEvent(ev) {
-        log.push(`${ev.type} ${this.label}${ev.key ? ` ${ev.key}` : ""}`);
-        this.hooks[ev.type]?.();
-        return true;
-      },
-      ...extra,
-    });
-  const field = (label) =>
-    make("INPUT", label, {
-      type: "text",
-      value: "",
-      selectionStart: 0,
-      selectionEnd: 0,
-      selectionDirection: "none",
-      setSelectionRange(s, e, d) {
-        this.selectionStart = s;
-        this.selectionEnd = e;
-        this.selectionDirection = d;
-      },
-      select() {
-        this.selectionStart = 0;
-        this.selectionEnd = this.value.length;
-      },
-    });
-  const A = field("A");
-  const B = field("B");
-  const C = field("C");
-  body = make("BODY", "body");
-  body.children = body.childNodes = [A, B, C];
-  body.childElementCount = 3;
-  doc.body = body;
-  doc.activeElement = body;
-
-  const context = vm.createContext({
-    Element,
-    Event,
-    KeyboardEvent,
-    MouseEvent,
-    WeakRef,
-    document: doc,
-    innerWidth: 1000,
-    innerHeight: 800,
-  });
-  context.window = context;
-  context.top = context;
-  vm.runInContext(HELPERS, context);
-
-  const page = {
-    A,
-    B,
-    C,
-    body,
-    log,
-    doc,
-    refs: {},
-    act: (kind, opts) => JSON.parse(JSON.stringify(context.__mcpAct(kind, opts) ?? null)),
-    snapshot() {
-      const tree = context.__mcpA11y({ shared: true });
-      for (const n of tree.children) page.refs[n.name] = n.nodeId;
-    },
-    /** The user clicks into a field through the viewer and puts the caret somewhere. */
-    userFocuses(el, caret = el.value.length) {
-      el.focus();
-      el.setSelectionRange(caret, caret, "none");
-      log.length = 0;
-    },
-    /** The user types through the viewer: a trusted input event on their focus. */
-    userTypes(text) {
-      const el = doc.activeElement;
-      el.value += text;
-      const ev = { type: "input", isTrusted: true, target: el, composedPath: () => [el] };
-      for (const fn of listeners.input ?? []) fn(ev);
-      log.length = 0;
-    },
-    /** A trusted pointer/key event on `el` (the user's, or the agent's CDP input). */
-    fire(type, el, extra = {}) {
-      const ev = { type, isTrusted: true, target: el, composedPath: () => [el], ...extra };
-      for (const fn of listeners[type] ?? []) fn(ev);
-    },
-    /** A trusted input event the agent's CDP insert causes on `el`. */
-    trustedInsert(el, text) {
-      el.value += text;
-      const ev = { type: "input", isTrusted: true, target: el, composedPath: () => [el] };
-      for (const fn of listeners.input ?? []) fn(ev);
-    },
-  };
-  page.snapshot();
-  return page;
-}
 
 test("viewed: a synthetic type puts the user's focus and caret back in the same task", () => {
   const p = makePage();
@@ -203,19 +41,28 @@ test("viewed: typing into the user's own focused field is refused user_typing_he
   assert.equal(p.A.value, "mine!");
 });
 
-test("a replace of text the user typed since the last snapshot is refused until a snapshot; append is allowed", () => {
+test("a replace of text the user typed is refused until its stamp comes back; append is allowed", () => {
   const p = makePage();
   p.userFocuses(p.B);
   p.userTypes("draft");
   p.userFocuses(p.A);
-  assert.deepEqual(p.act("type", { ref: p.refs.B, text: "x", append: false, ...VIEWED }), {
-    refuse: "user_text_unseen",
-  });
+  const refused = { refuse: "user_text_unseen", ref: p.refs.B };
+  assert.deepEqual(p.act("type", { ref: p.refs.B, text: "x", append: false, ...VIEWED }), refused);
   assert.equal(p.B.value, "draft");
   assert.equal(p.act("type", { ref: p.refs.B, text: " more", append: true, ...VIEWED }).typed, " more");
   assert.equal(p.B.value, "draft more");
-  p.snapshot();
-  assert.equal(p.act("type", { ref: p.refs.B, text: "final", append: false, ...VIEWED }).typed, "final");
+  // The walk stamps the field; only a bridge that showed the text returns the
+  // stamp, and the user's next keystroke makes it worthless.
+  const stampOf = () => p.walk().children.find((n) => n.name === "B").userText;
+  const { stamp, text } = stampOf();
+  assert.equal(text, "draft more");
+  const replace = (seen) => p.act("type", { ref: p.refs.B, text: "final", append: false, seen, ...VIEWED });
+  assert.deepEqual(replace(["other:1"]), refused);
+  p.userFocuses(p.B);
+  p.userTypes("!");
+  p.userFocuses(p.A);
+  assert.deepEqual(replace([stamp]), refused);
+  assert.equal(replace([stampOf().stamp]).typed, "final");
   assert.equal(p.B.value, "final");
 });
 
@@ -286,7 +133,7 @@ test("trusted key: focus moves to the virtual focus for the key and back after",
   assert.equal(p.doc.activeElement, p.A);
 });
 
-test("trusted type: the agent's own trusted insert is not taken for the user's typing", () => {
+test("trusted type: the text it leaves is replaced only once shown, for the user's keys can land in it", () => {
   const p = makePage();
   p.userFocuses(p.A);
   const prep = p.act("focus_ref", { ref: p.refs.B, append: false, ...VIEWED });
@@ -295,7 +142,10 @@ test("trusted type: the agent's own trusted insert is not taken for the user's t
   p.trustedInsert(p.B, "hi");
   assert.deepEqual(p.act("shared_end", { ref: p.refs.B }), { restored: true });
   assert.equal(p.doc.activeElement, p.A);
-  assert.equal(p.act("type", { ref: p.refs.B, text: "again", append: false, ...VIEWED }).typed, "again");
+  const again = (seen) => p.act("type", { ref: p.refs.B, text: "again", append: false, seen, ...VIEWED });
+  assert.equal(again([]).refuse, "user_text_unseen");
+  const { stamp } = p.walk().children.find((n) => n.name === "B").userText;
+  assert.equal(again([stamp]).typed, "again");
   assert.deepEqual(p.act("read_text", { ref: p.refs.B }), { text: "again" });
 });
 
@@ -376,4 +226,100 @@ test("settled: also after a trusted action's shared_end", () => {
   p.B.focus();
   assert.deepEqual(p.act("shared_settled", {}), { reRestored: true });
   assert.equal(p.doc.activeElement, p.A);
+});
+
+/** The page types where its focus is, as a browser's execCommand does. */
+function withExecCommand(p) {
+  p.doc.execCommand = (_cmd, _ui, text) => {
+    const el = p.doc.activeElement;
+    if (el.tagName === "INPUT") el.value += text;
+    else el.typed = text;
+    return true;
+  };
+}
+
+test("typing into part of an editor goes to that editor, never to the field the user is in", () => {
+  for (const append of [true, false]) {
+    const p = makePage({ paragraphs: ["one", "two"] });
+    withExecCommand(p);
+    p.A.value = "user draft";
+    p.userFocuses(p.A);
+    const editor = p.walk().children.find((n) => n.name === "E");
+    const opts = { ref: editor.children[1].nodeId, append, seen: [editor.userText.stamp], ...VIEWED };
+    assert.equal(p.act("type", { ...opts, text: "agent" }).typed, "agent");
+    assert.equal(p.A.value, "user draft");
+    assert.equal(p.E.typed, "agent");
+    assert.equal(p.doc.activeElement, p.A);
+
+    // An editor that will not take focus is written to directly instead.
+    p.E.focus = () => {};
+    const after = p.walk().children.find((n) => n.name === "E").userText.stamp;
+    p.act("type", { ...opts, seen: [after], text: "direct" });
+    assert.equal(p.A.value, "user draft");
+    assert.match(p.E.textContent, /direct/);
+  }
+});
+
+test("the agent's own focus in an editor is not taken for the user's", () => {
+  const p = makePage({ paragraphs: ["one", "two"] });
+  const part = p.walk().children.find((n) => n.name === "E").children[1].nodeId;
+  p.act("type", { ref: part, text: "a", append: true, ...VIEWED }); // nobody is typing: focus stays
+  assert.equal(p.doc.activeElement, p.E);
+  assert.equal(p.act("type", { ref: part, text: "b", append: true, ...VIEWED }).typed, "b");
+});
+
+test("trusted type: a field that does not take focus stops it, for the text would land elsewhere", () => {
+  const p = makePage();
+  p.A.value = "user draft";
+  p.userFocuses(p.A);
+  p.B.focus = () => {};
+  const out = p.act("focus_ref", { ref: p.refs.B, append: false, ...VIEWED });
+  assert.match(out.error, /did not take focus, so nothing was typed/);
+  p.act("shared_end", {});
+  assert.equal(p.doc.activeElement, p.A);
+});
+
+test("trusted type: one that cannot begin leaves the user's field theirs", () => {
+  const p = makePage();
+  p.userFocuses(p.A);
+  assert.ok(p.act("focus_ref", { ref: "999", append: false, ...VIEWED }).error);
+  p.act("shared_end", {}); // always follows
+  assert.deepEqual(p.act("type", { ref: p.refs.A, text: "x", append: true, ...VIEWED }), {
+    refuse: "user_typing_here",
+  });
+});
+
+test("trusted type: a field with no caret to place is not appended to over its own text", () => {
+  const p = makePage();
+  p.B.type = "email";
+  p.B.value = "a@example.com";
+  p.B.setSelectionRange = () => {
+    throw new Error("InvalidStateError");
+  };
+  const out = p.act("focus_ref", { ref: p.refs.B, append: true, ...VIEWED });
+  assert.match(out.error, /cannot append to ref \S+, a field of type "email"/);
+  assert.equal(p.act("focus_ref", { ref: p.refs.B, append: false }).focused, true);
+});
+
+test("a field inside an editor is its own: typed into, given its focus back, and not removed under the user", () => {
+  const p = makePage({ paragraphs: ["one"] });
+  const inner = p.addToEditor(0, "INPUT", {}, "", {
+    type: "text",
+    value: "caption",
+    isContentEditable: true, // as the browser reports it
+    setSelectionRange() {},
+  });
+  p.E.contains = (el) => el === p.E || el === inner;
+  const find = (n) => (n.value === "caption" ? n.nodeId : n.children?.map(find).find(Boolean));
+  const ref = find(p.walk());
+  assert.equal(p.act("focus_ref", { ref, append: true, ...VIEWED }).focused, true);
+  assert.equal(p.doc.activeElement, inner);
+  p.act("shared_end", {});
+
+  p.fire("pointerdown", inner); // the user takes it
+  p.act("type", { ref: p.refs.B, text: "x", append: true, ...VIEWED });
+  assert.equal(p.doc.activeElement, inner);
+  assert.deepEqual(p.act("type", { ref: p.refs.E, text: "x", append: false, ...VIEWED }), {
+    refuse: "user_typing_here",
+  });
 });

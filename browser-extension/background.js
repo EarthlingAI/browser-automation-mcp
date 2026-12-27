@@ -1596,7 +1596,7 @@ async function doSnapshotCapture(tabId, opts) {
     if (opts.withTree) {
       await ensureHelpers(tabId);
       // Engine role: the walk also starts the page's watch for the user's
-      // typing and marks what they typed so far as seen by the agent.
+      // typing, and stamps the text that may be theirs.
       const [exec] = await chrome.scripting.executeScript({
         target: { tabId, allFrames: false },
         func: (o) => globalThis.__mcpA11y?.(o),
@@ -1729,18 +1729,10 @@ async function descendCrossOriginFrames(tabId, mainTree) {
   // Candidate frames to descend: every non-main frame whose origin differs from
   // the top document (same-origin frames are already inline from the main walk).
   const pending = frames.filter(
-    (f) =>
-      f.frameId !== 0 &&
-      originOfUrl(f.url) !== mainOrigin &&
-      !isForeignExtensionUrl(f.url),
+    (f) => f.frameId !== 0 && originOfUrl(f.url) !== mainOrigin,
   );
   const registry = new Map();
   if (!mainTree.frames) mainTree.frames = [];
-  // Chrome never lets one extension into another's frame, so asking again
-  // cannot help; say so instead of leaving it looking like a failed attempt.
-  for (const entry of mainTree.frames)
-    if (isForeignExtensionUrl(entry.url))
-      entry.reason = "belongs to another browser extension; cannot be read";
   // Rounds: a frame can only splice once its parent's subtree is present, so we
   // re-sweep until a full pass makes no progress.
   let progressed = true;
@@ -1779,16 +1771,18 @@ async function descendCrossOriginFrames(tabId, mainTree) {
       // the serializer still prints "not descended" and the agent keeps the
       // browser_click_xy fallback. Marking it descended here would be a failure
       // masquerading as success.
-      if (!sub || !Array.isArray(sub.children) || !sub.children.length) {
-        continue;
-      }
+      // A frame whose body is itself an editor (a rich-text frame) keeps the
+      // body: it is the ref to type into and to scope to, empty or not.
+      const isEditor = Boolean(sub?.editor);
+      if (!isEditor && !sub?.children?.length) continue;
       const logicalN = allocFrameNumber(tabId, f.frameId);
       registry.set(logicalN, f.frameId);
       const dx = leaf.rect?.x || 0;
       const dy = leaf.rect?.y || 0;
       const ddepth = leaf.depth || 0;
-      for (const child of sub.children) {
-        rebaseSubtree(child, logicalN, dx, dy, ddepth);
+      if (isEditor) Object.assign(sub, { role: "textbox", name: "" });
+      for (const child of isEditor ? [sub] : sub.children) {
+        rebaseSubtree(child, logicalN, dx, dy, ddepth + (isEditor ? 1 : 0));
         leaf.children.push(child);
       }
       // Success: flip the boundary marker (drop `crossOrigin`, set
@@ -2235,13 +2229,6 @@ async function leaseAttach(tabId) {
   }
 }
 
-function isForeignExtensionUrl(url) {
-  return (
-    !!url?.startsWith("chrome-extension://") &&
-    !url.startsWith(`chrome-extension://${chrome.runtime.id}`)
-  );
-}
-
 /**
  * Likely-culprit naming for a blocked attach: another extension's frames
  * inside the tab. Chrome refuses debugger.attach while a different debugger
@@ -2254,7 +2241,12 @@ async function listForeignExtensionOrigins(tabId) {
     const frames = await chrome.webNavigation.getAllFrames({ tabId });
     const origins = new Set();
     for (const f of frames ?? []) {
-      if (isForeignExtensionUrl(f.url)) origins.add(new URL(f.url).origin);
+      if (
+        f.url?.startsWith("chrome-extension://") &&
+        !f.url.startsWith(`chrome-extension://${chrome.runtime.id}`)
+      ) {
+        origins.add(new URL(f.url).origin);
+      }
     }
     return [...origins];
   } catch {
@@ -2637,9 +2629,11 @@ async function dispatchTrustedType(tabId, c) {
     focused = await runHelper(tabId, "focus_ref", {
       ref: c.ref,
       append: c.append,
+      seen: c.seen,
       ...(c.shared ? { shared: c.shared } : {}),
     });
-    if (focused && focused.error) return focused;
+    if (focused?.error) return focused;
+    if (!focused?.focused) return { error: "The page did not get ready for typing, so nothing was typed. Try again." };
     await sendDebuggerCommand(tabId, "Input.insertText", { text: c.text });
   } finally {
     if (c.shared) await endSharedFocus(tabId, { ref: c.ref });
@@ -2967,7 +2961,11 @@ async function runHelper(tabId, kind, opts) {
   });
   const out = result?.result;
   // A shared-focus refusal from the page (user_typing_here, user_text_unseen).
-  if (out && typeof out.refuse === "string") throw sharedFocusError(out.refuse);
+  if (out && typeof out.refuse === "string") {
+    const { frameN } = parseFrameRef(opts?.ref);
+    const field = out.ref && frameN ? `f${frameN}:${out.ref}` : out.ref;
+    throw sharedFocusError(out.refuse, field);
+  }
   return out;
 }
 

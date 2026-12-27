@@ -464,7 +464,9 @@ test("auto-snapshot falls back to full when the diff would be larger than the fu
 
   const out = await replaySnapshot(ctx);
   assert.equal(out.payload.meta.mode, "full", "an oversized diff must fall back to full");
-  assert.ok(out.payload.tree.startsWith("- "), "full outline, not a Δ diff");
+  const [note, first] = out.payload.tree.split("\n");
+  assert.match(note, /^NOTE: this action changed so much of the page \(Δ .*\) that it is shown whole/);
+  assert.ok(first.startsWith("- "), "full outline, not a Δ diff");
 });
 
 test("explicit-style call (allowDiff unset) always returns full and refreshes the baseline", async () => {

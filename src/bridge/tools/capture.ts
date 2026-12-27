@@ -37,7 +37,8 @@ import {
   RawNode,
 } from "../../snapshot/prune";
 import { field, FIELD_CHARS, LABEL_CHARS, serializeTree } from "../../snapshot/serialize";
-import { firstAddedRef, serializeDiff } from "../../snapshot/diff";
+import { diffTrees, type TreeDiff } from "../../snapshot/diff";
+import { printedBy, seenUserText, type Printed } from "../../snapshot/seen";
 import { windowTree } from "../../snapshot/window";
 import type { TabId } from "../../protocol";
 import {
@@ -46,6 +47,7 @@ import {
   populateRefs,
   type ToolContext,
 } from "../registry";
+import { MAX_CHARS_LIMIT, MIN_CHARS_LIMIT } from "../session";
 import { computeDrawStroke } from "./containment";
 import {
   resolveSavePath,
@@ -185,6 +187,59 @@ function summariseFrames(frames: FrameSummary[]): FrameSummary[] {
         ? `${f.url.slice(0, FRAME_URL_CHARS)}…`
         : f.url,
   }));
+}
+
+/** Why the page is shown when an action's own changes do not fit, and where they are. */
+function changesNote(diff: TreeDiff, opts: CaptureOpts): string {
+  const same = [
+    ...reachArgs(opts),
+    opts.viewportOnly ? "viewportOnly:true" : "",
+  ].filter(Boolean);
+  const at = [
+    diff.firstAdded ? `what it added starts at from:"${diff.firstAdded}"` : "",
+    diff.firstChanged ? `what it changed at from:"${diff.firstChanged}"` : "",
+    diff.firstRemoved ? `the first node it removed was ${diff.firstRemoved}` : "",
+  ].filter(Boolean);
+  return (
+    `this action changed more than fits in maxChars (${diff.header}), so the page is shown ` +
+    (diff.first ? `from the first change` : `from the top`) +
+    `: ${at.join("; ")}` +
+    (same.length ? `, with ${same.join(", ")}` : "") +
+    (diff.first ? `. Call browser_snapshot for the top of the page` : "")
+  );
+}
+
+/** Room for a page to grow a little between a NOTE and the call it asks for. */
+const SCOPE_MARGIN_CHARS = 500;
+
+/**
+ * How to read a node whose own text the budget could not hold. The size is that
+ * of the outline the advised call returns: a scope may show more than the node.
+ */
+function cutNote(tree: RawNode, ref: string, opts: CaptureOpts): string {
+  const { meta: _meta, ...outline } = prune(findScope(tree, ref) ?? tree, {
+    viewportOnly: false,
+    detail: opts.detail,
+  });
+  const maxChars = Math.max(
+    MIN_CHARS_LIMIT,
+    serializeTree(outline as PrunedNode, Infinity).length + SCOPE_MARGIN_CHARS,
+  );
+  const call = [`scope:"${ref}"`, ...reachArgs(opts)];
+  return (
+    `ref ${ref} holds more text than fits here. ` +
+    (maxChars <= MAX_CHARS_LIMIT
+      ? `Read it whole with ${call.join(", ")}, maxChars:${maxChars}`
+      : `It is longer than any snapshot can be: ${call.join(", ")}, save_tree_to_path:true writes it whole to a file`)
+  );
+}
+
+/** The arguments without which another call may not have this one's refs. */
+function reachArgs(opts: CaptureOpts): string[] {
+  return [
+    opts.detail === "full" ? `detail:"full"` : "",
+    opts.includeCrossOriginFrames ? "includeCrossOriginFrames:true" : "",
+  ].filter(Boolean);
 }
 
 interface AnnotateImageResponse {
@@ -330,19 +385,24 @@ export async function runUnifiedCapture(
     // tree; only what is printed is held to the budget.
     const notes: string[] = [];
     let body: string | undefined;
+    let printed: Printed;
+    let from = opts.from;
     if (prior) {
-      const diffBody = serializeDiff(prior, newTree);
-      if (diffBody.length < serializeTree(newTree).length) {
-        if (diffBody.length <= opts.maxChars) {
-          body = diffBody;
-          snapMeta.mode = "diff";
-        } else {
-          const added = firstAddedRef(prior, newTree);
-          notes.push(
-            `this action changed more than fits in maxChars (${diffBody.slice(0, diffBody.indexOf("\n"))}), so the page is shown instead` +
-              (added ? `; what it added starts at from:"${added}"` : ""),
-          );
-        }
+      const diff = diffTrees(prior, newTree);
+      const wholePage = serializeTree(newTree).length;
+      if (diff.text.length <= opts.maxChars && diff.text.length < wholePage) {
+        body = diff.text;
+        printed = diff.printed;
+        snapMeta.mode = "diff";
+      } else if (wholePage > opts.maxChars) {
+        // Neither fits, and the baseline moves on: this is the only result
+        // that can say what the action did.
+        notes.push(changesNote(diff, opts));
+        from = diff.first;
+      } else {
+        notes.push(
+          `this action changed so much of the page (${diff.header}) that it is shown whole instead`,
+        );
       }
     }
     if (body === undefined) {
@@ -355,15 +415,16 @@ export async function runUnifiedCapture(
       const shown = windowTree(newTree, {
         maxChars: opts.maxChars,
         fieldChars,
-        from: opts.from,
+        from,
         find: opts.find,
       });
       if (!shown)
         throw new Error(
           `from ref ${opts.from} is not in this snapshot — the page changed, or the ref lies outside the scope or viewport asked for. ` +
-            `Call browser_snapshot without 'from' to start again at the top.`,
+            `Repeat the detail, includeCrossOriginFrames, viewportOnly and scope of the snapshot the ref came from, or call browser_snapshot without 'from' to start again at the top.`,
         );
       body = serializeTree(shown.tree, fieldChars);
+      printed = printedBy(shown.tree, fieldChars);
       if (shown.matches !== undefined) {
         snapMeta.matches = shown.matches;
         notes.push(
@@ -376,12 +437,15 @@ export async function runUnifiedCapture(
       if (shown.truncated) {
         snapMeta.truncated = shown.truncated;
         const next = shown.truncated.continue_from;
-        const kept = [
+        const call = [
+          `from:"${next}"`,
           opts.scope ? `scope:"${opts.scope}"` : "",
+          ...reachArgs(opts),
+          opts.viewportOnly ? "viewportOnly:true" : "",
           opts.find ? "the same find" : "",
         ].filter(Boolean);
         notes.push(
-          `showing ${shown.truncated.shown} of ${shown.truncated.total} nodes. Continue with from:"${next}"${kept.length ? ` and ${kept.join(" and ")}` : ""}` +
+          `showing ${shown.truncated.shown} of ${shown.truncated.total} nodes. Continue with ${call.join(", ")}` +
             (opts.find ? "" : `; or find:"text" to jump to what you need`) +
             (opts.viewportOnly || opts.find
               ? ""
@@ -389,7 +453,14 @@ export async function runUnifiedCapture(
             `, scope:"<ref>" for one region`,
         );
       }
+      if (shown.cut) notes.push(cutNote(captureResp.tree, shown.cut, opts));
+      if (shown.skipped)
+        notes.push(
+          `${shown.skipped} enclosing ${shown.skipped === 1 ? "node is" : "nodes are"} left out above what is shown`,
+        );
     }
+    for (const [ref, stamp] of seenUserText(captureResp.tree, printed!))
+      ctx.session.seenUserText.set(ref, stamp);
     if (notes.length) snapMeta.notice = notes.join(". ");
     // Lead the outline with every note that must not be missed: what this
     // snapshot leaves out plus any STANDING environment condition —
@@ -497,24 +568,30 @@ export async function runUnifiedCapture(
         ...r,
         drawStroke: drawStrokeFlags[i]!,
       }));
-      const annotated = (await ctx.daemon.exec(tabId, {
-        kind: "annotate_image",
-        imageBase64,
-        format: imageFormat,
-        quality: opts.quality,
-        rects,
-        // {w:0, h:0} defensive fallback — the extension's scale formula
-        // short-circuits to identity when either dimension is 0, so the
-        // capture itself doesn't crash if helpers ever return a synthetic
-        // root (missing document.body). The fallback path logs a breadcrumb
-        // extension-side so the failure is visible.
-        cssViewport: captureResp.cssViewport ?? { w: 0, h: 0 },
-        maxWidth: opts.maxWidth,
-        constants: { ...VISUAL_CONSTANTS },
-      })) as AnnotateImageResponse;
-      imageBase64 = annotated.dataBase64;
-      imageFormat = annotated.format;
-      resizedTo = annotated.resizedTo ?? resizedTo;
+      try {
+        const annotated = (await ctx.daemon.exec(tabId, {
+          kind: "annotate_image",
+          imageBase64,
+          format: imageFormat,
+          quality: opts.quality,
+          rects,
+          // {w:0, h:0} defensive fallback — the extension's scale formula
+          // short-circuits to identity when either dimension is 0, so the
+          // capture itself doesn't crash if helpers ever return a synthetic
+          // root (missing document.body). The fallback path logs a breadcrumb
+          // extension-side so the failure is visible.
+          cssViewport: captureResp.cssViewport ?? { w: 0, h: 0 },
+          maxWidth: opts.maxWidth,
+          constants: { ...VISUAL_CONSTANTS },
+        })) as AnnotateImageResponse;
+        imageBase64 = annotated.dataBase64;
+        imageFormat = annotated.format;
+        resizedTo = annotated.resizedTo ?? resizedTo;
+      } catch (err: any) {
+        // The tree must still be returned: the diff baseline has moved on to it
+        // and its text counts as shown to the agent.
+        payload.annotateError = `the picture has no ref badges: ${err?.message ?? String(err)}`;
+      }
     }
   }
 

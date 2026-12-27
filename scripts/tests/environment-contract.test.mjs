@@ -318,7 +318,7 @@ test("standing attachBlocked → snapshot outline leads with a NOTE naming the a
 
 test("no standing state → snapshot outline has no NOTE lead", async () => {
   const { callbacks } = setup({ responses: [CAPTURE_RESPONSE] });
-  const res = await callbacks.get("browser_snapshot")({ tabId: 7 });
+  const res = await callbacks.get("browser_snapshot")({ tabId: 7, maxChars: 25_000 });
   const firstLine = parse(res).tree.split("\n")[0];
   assert.ok(!firstLine.startsWith("NOTE: "), `unexpected NOTE lead: ${firstLine}`);
   assert.match(firstLine, /^- WebArea/, "outline starts straight at the root node");

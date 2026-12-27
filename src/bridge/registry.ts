@@ -35,7 +35,8 @@ const AUTO_SNAPSHOT_FIELDS = {
         "led by a 'Δ {A} added, {R} removed, {K} changed' header, then '+ {node}' / '- {node}' / " +
         "'~ {node} field: old → new' lines keyed by ref ('~ … occluded: false → true' = a layer slid over it), " +
         "or 'Δ no changes'. It falls back to the full outline when there's no prior snapshot or the page turned " +
-        "over completely; payload.meta.mode ('diff' | 'full') says which. Call browser_snapshot for the full tree.",
+        "over completely; a change too large for maxChars shows the page from its first change, with a NOTE of the " +
+        "counts and refs. payload.meta.mode ('diff' | 'full') says which. Call browser_snapshot for the full tree.",
     ),
   delay: z
     .coerce.number()
@@ -331,6 +332,7 @@ export function populateRefs(
   // (The latest-snapshot map is wholesale-replaced regardless.)
   if (session.lastSnapshotTabId !== tabId) {
     session.refRegistry = new Map();
+    session.seenUserText = new Map();
   }
   session.lastSnapshotRefs = new Map();
   session.lastSnapshotTabId = tabId;
@@ -703,6 +705,11 @@ export async function execOnLeasedTab(
     finalCommand = { ...command, settle: call.settle } as ExtCommand;
   }
   if (call) call.settle = undefined;
+  if (command.kind === "type" && !command.append && ctx.session.seenUserText.size)
+    finalCommand = {
+      ...finalCommand,
+      seen: [...ctx.session.seenUserText.values()],
+    } as ExtCommand;
   const result = await ctx.daemon.exec(target, finalCommand);
   ctx.session.lastLeasedTab = target;
   return result;

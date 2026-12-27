@@ -26,11 +26,10 @@ import {
   TABLE_ROLES,
 } from "./roles";
 
-/** A child frame the walk met. `reason` says why one can never be read. */
+/** A child frame the walk met, and whether its content is in the tree. */
 export interface FrameSummary {
   url: string;
   descended: boolean;
-  reason?: string;
 }
 
 export interface RawNode {
@@ -108,6 +107,13 @@ export interface RawNode {
    * helpers.js assignment has a typed shape to mirror.
    */
   cssViewport?: { w: number; h: number };
+  /**
+   * On a field holding text that may be the user's, on a page they share with
+   * the agent: the text a result must print for the agent to have seen it all
+   * (null when some of it is in no walk), and an opaque stamp for it. The page
+   * lets the agent replace the text only against its stamp (seen.ts).
+   */
+  userText?: { stamp: string; text: string | null };
   children: RawNode[];
 }
 
@@ -140,6 +146,11 @@ export interface PrunedNode {
   frameUrl?: string;
   /** See RawNode.block. Keeps separate paragraphs apart; never rendered. */
   block?: string;
+  /**
+   * Longest single field to print of this node, where it differs from the
+   * outline's. Rendering annotation from window.ts; NOT diff-tracked.
+   */
+  fieldChars?: number;
   children?: PrunedNode[];
 }
 

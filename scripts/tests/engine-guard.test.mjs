@@ -730,11 +730,13 @@ test("shared focus: refusals carry their stable kind and plain message", () => {
   const here = G.sharedFocusError(G.USER_TYPING_HERE);
   assert.equal(here.code, "user_typing_here");
   assert.equal(here.message, "The user is typing in this field; use another field or ask them.");
-  const unseen = G.sharedFocusError(G.USER_TEXT_UNSEEN);
+  const unseen = G.sharedFocusError(G.USER_TEXT_UNSEEN, "12");
   assert.equal(unseen.code, "user_text_unseen");
-  assert.equal(
-    unseen.message,
-    "The user has typed in this field since your last snapshot; take a snapshot to see it before replacing it.",
+  assert.match(unseen.message, /call browser_snapshot with scope:"12", and a larger maxChars if it is cut\. Or use append:true/);
+  assert.match(
+    G.sharedFocusError(G.USER_TEXT_UNSEEN, "f2:12").message,
+    /with scope:"f2:12" and includeCrossOriginFrames:true,/,
+    "a field in a cross-origin frame is found only by a snapshot that descends",
   );
   const notTaken = G.sharedFocusError(G.NOT_TAKEN);
   assert.equal(notTaken.code, "not_taken");

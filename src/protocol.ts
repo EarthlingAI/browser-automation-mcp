@@ -466,6 +466,8 @@ export type ExtCommand =
       text: string;
       append?: boolean;
       trusted?: boolean;
+      /** Stamps of the user's text this session has been shown (RawNode.userText). */
+      seen?: string[];
       settle?: SettleOptions;
     }
   | {

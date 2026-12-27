@@ -149,6 +149,16 @@ test("browser_click(trusted) on a rect-less ref errors before any daemon hop", a
   assert.equal(calls.length, 0, "no command should have been sent");
 });
 
+test("browser_click(trusted) on a line of text says what to do instead", async () => {
+  const { calls, callbacks, session } = setup([], {});
+  const meta = { role: "text", tabId: TAB, snapshotAt: Date.now() };
+  session.lastSnapshotRefs.set("9", meta);
+  session.refRegistry.set("9", meta);
+  const res = await callbacks.get("browser_click")({ ref: "9", button: "left", clickCount: 1, trusted: true, tabId: TAB });
+  assert.match(parse(res).error, /ref 9 is a line of text.*trusted:false/);
+  assert.equal(calls.length, 0);
+});
+
 test("browser_click(trusted) liveness-probes a stale ref and proceeds to click_xy when live", async () => {
   // refNeedsVerification is true when isStale ⇒ a resolve_ref probe runs first;
   // a live (truthy) probe lets the trusted click proceed with the snapshot rect.

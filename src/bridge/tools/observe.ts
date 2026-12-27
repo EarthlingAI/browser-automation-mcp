@@ -8,7 +8,7 @@ import {
   targetTab,
 } from "../registry";
 import { coerceToArray, coerceBoolean, tabIdSchema } from "./coerce";
-import { DEFAULT_MAX_CHARS } from "../session";
+import { DEFAULT_MAX_CHARS, MAX_CHARS_LIMIT, MIN_CHARS_LIMIT } from "../session";
 import { runUnifiedCapture } from "./capture";
 import { saveToPathSchema, saveTreeToPathSchema } from "./save";
 
@@ -32,7 +32,7 @@ export function registerObserveTools(
       "controls, text, tables — plus same-origin iframes and open shadow DOM), and nothing is ranked or silently " +
       "dropped: a longer page stops at `maxChars` with a NOTE giving the ref to continue `from`, and text cut " +
       "for length ends `…\" (+N chars)`, readable in full with `scope`. To locate something on a long page use " +
-      "`find`. Refs are stable and non-evicting — a ref keeps resolving while its " +
+      "`find`. A `text` line's ref acts on the element holding it, and has no position for a trusted click. Refs are stable and non-evicting — a ref keeps resolving while its " +
       "element stays in the DOM even if a later snapshot omitted it; acting on a genuinely-removed ref returns an " +
       "error listing nearby refs. `screenshot` is tri-state: \"off\" (default, tree only), \"annotated\" (tree + a " +
       "native image block with each ref's number badged on the live page — vision-ready for planning the next " +
@@ -59,13 +59,13 @@ export function registerObserveTools(
       maxChars: z
         .coerce.number()
         .int()
-        .min(2000)
-        .max(100_000)
+        .min(MIN_CHARS_LIMIT)
+        .max(MAX_CHARS_LIMIT)
         .default(DEFAULT_MAX_CHARS)
         .describe(
           "Longest outline to return, in characters. A longer page is shown from the top in document " +
-            "order up to this length, with a NOTE saying where it continues. Applies to the " +
-            "auto-snapshots that follow too.",
+            "order up to this length, with a NOTE saying where it continues; NOTE lines come on top. " +
+            "Applies to the auto-snapshots that follow too, unless given with `scope`.",
         ),
       from: z
         .string()
@@ -172,7 +172,8 @@ export function registerObserveTools(
       // saving a per-call opt-in, never session modes.
       updateSnapshotParams(ctx.session, {
         detail,
-        maxChars,
+        // A budget asked for one region is about that region.
+        ...(scope ? {} : { maxChars }),
         viewportOnly,
         screenshot,
         quality,

@@ -9,7 +9,8 @@
  *      space-joined; the merged node carries the FIRST fragment's ref). Text
  *      of different blocks stays apart: those are separate paragraphs.
  *   2. Drop a leaf text child whose name equals the parent's name — the parent
- *      line already says it.
+ *      line already says it. Not in a text field, whose name is its label: text
+ *      equal to it is still the field's content.
  *   3. Drop decorative images: nameless, childless image nodes. Likewise
  *      (3b) nameless, childless cells — layout-table scaffolding — EXCEPT in a
  *      table containing collapsed rows, where an expanded row's empty cell
@@ -43,6 +44,7 @@ import {
 } from "./roles";
 
 const TEXT_ROLES = new Set(["text", "StaticText"]);
+const FIELD_ROLES = new Set(["textbox", "searchbox"]);
 const IMAGE_ROLES = new Set(["image", "img"]);
 /**
  * Wrapper roles eligible for rule-5 unwrap — pure structure with no semantics.
@@ -135,7 +137,8 @@ function distillNode(
     // Rule 2 + 4: leaf text/generic child restating the parent's name.
     if (
       (TEXT_ROLES.has(c.role) || WRAPPER_ROLES.has(c.role)) &&
-      sameName(c.name, node.name)
+      sameName(c.name, node.name) &&
+      !FIELD_ROLES.has(node.role)
     )
       return false;
     // Rule 3: decorative image — nameless and childless says nothing.

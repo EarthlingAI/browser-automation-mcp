@@ -160,7 +160,7 @@ export function registerInteractTools(
     action: "click",
     title: "Click an element",
     description:
-      "Click an element by `ref` from a recent snapshot. Supports modifiers, double/right click. Set trusted:true to escalate to a real CDP coordinate click (clicks the ref's centre) for widgets that gate on event.isTrusted or sit under an overlay — costs the debugger infobar; see browser_click_xy for arbitrary coordinates.",
+      "Click an element by `ref` from a recent snapshot. Supports modifiers, double/right click. Set trusted:true to escalate to a real CDP coordinate click (clicks the ref's centre, so not a `text` line's ref) for widgets that gate on event.isTrusted or sit under an overlay — costs the debugger infobar; see browser_click_xy for arbitrary coordinates.",
     annotations: ACTION_WRITE,
     schema: {
       ref: z.string().describe('Element ref from browser_snapshot (e.g. "5").'),
@@ -194,6 +194,12 @@ export function registerInteractTools(
           );
         }
         const meta = resolveRef(ctx.session, ref);
+        if (!meta.rect && meta.role === "text")
+          throw new Error(
+            `ref ${ref} is a line of text, which has no position of its own for a trusted click. ` +
+              `Click it with trusted:false (that clicks the element holding it), use the ref of the control around it ` +
+              `(browser_snapshot detail:"full" shows every element), or browser_click_xy with coordinates from a screenshot.`,
+          );
         if (!meta.rect)
           throw new Error(
             `ref ${ref} has no bounding rect — can't compute a trusted-click coordinate. Re-run browser_snapshot, or use browser_click_xy with explicit coordinates.`,

@@ -568,26 +568,146 @@ test("text cut for length is whole when scoped to its ref", async () => {
   assert.ok(scoped.payload.tree.includes(`${long}"`), "every fragment of the paragraph, uncut");
 });
 
-test("an action that changes more than the budget shows the page and where the change starts", async () => {
-  const ctx = pageCtx(
-    longPage(
-      Array.from({ length: 80 }, (_, i) => ({
-        nodeId: String(300 + i),
-        role: "button",
-        name: `Added line ${i} with some more words in it`,
-        depth: 1,
-        inViewport: true,
-        children: [],
-      })),
-    ),
+test("a node whose own text outgrows the budget says how to read it whole", async () => {
+  const huge = (chars) =>
+    longPage([
+      { nodeId: "200", role: "textbox", name: "Log", value: "x".repeat(chars), depth: 1, inViewport: true, children: [] },
+    ]);
+  const fits = await capture(pageCtx(huge(40_000)), { scope: "200" });
+  assert.ok(fits.payload.tree.split("\n").slice(1).join("\n").length <= 25_000);
+  const [, maxChars] = fits.payload.tree.match(
+    /^NOTE: ref 200 holds more .* scope:"200", maxChars:(\d+)\n/,
   );
-  const before = pageCtx(longPage());
-  await capture(before, {});
-  ctx.session.lastPrunedTree = before.session.lastPrunedTree;
-  ctx.session.lastPrunedTreeTabId = 7;
-  const out = await capture(ctx, { maxChars: 2000, allowDiff: true });
-  assert.equal(out.payload.meta.mode, "full");
-  assert.match(out.payload.meta.notice, /what it added starts at from:"300"/);
+  const whole = await capture(pageCtx(huge(40_000)), { scope: "200", maxChars: Number(maxChars) });
+  assert.ok(whole.payload.tree.includes("x".repeat(40_000)));
+
+  const never = await capture(pageCtx(huge(300_000)), { scope: "200", maxChars: 100_000 });
+  assert.match(never.payload.tree, /^NOTE: ref 200 .* scope:"200", save_tree_to_path:true/);
+  assert.match(never.payload.tree, /\[ref=200\] = "x+…" \(\+\d+ chars\)$/);
+});
+
+test("the maxChars a NOTE gives is enough even where the scope shows more than the node", async () => {
+  // The text's scope is its whole block, whose other text is as long again.
+  const texts = [30_000, 30_000].map((n, i) => ({
+    nodeId: String(201 + i),
+    role: i ? "link" : "text",
+    name: "xy"[i].repeat(n),
+    block: "200",
+    depth: 2,
+    inViewport: true,
+    children: [],
+  }));
+  const tree = longPage([
+    { nodeId: "200", role: "paragraph", depth: 1, inViewport: true, children: texts },
+  ]);
+  const cut = await capture(pageCtx(tree), { scope: "201", maxChars: 2000 });
+  const [, maxChars] = cut.payload.tree.match(/scope:"201", maxChars:(\d+)/);
+  const whole = await capture(pageCtx(tree), { scope: "201", maxChars: Number(maxChars) });
+  assert.ok(whole.payload.tree.includes("x".repeat(30_000)));
+  assert.ok(whole.payload.tree.includes("y".repeat(30_000)));
+  assert.equal(whole.payload.meta.notice, undefined);
+});
+
+test("a NOTE's next call carries what this one needed to reach its refs", async () => {
+  const more = { detail: "full", includeCrossOriginFrames: true, maxChars: 2000 };
+  const page = await capture(pageCtx(longPage()), { ...more, viewportOnly: true, maxChars: 1000 });
+  assert.match(
+    page.payload.meta.notice,
+    /Continue with from:"\d+", detail:"full", includeCrossOriginFrames:true, viewportOnly:true/,
+  );
+  const found = await capture(pageCtx(longPage()), { maxChars: 1000, find: "button" });
+  assert.match(found.payload.meta.notice, /Continue with from:"\d+", the same find/);
+  const field = { nodeId: "200", role: "textbox", name: "L", value: "x".repeat(9000), depth: 1, inViewport: true, children: [] };
+  const cut = await capture(pageCtx(longPage([field])), { ...more, scope: "200" });
+  assert.match(
+    cut.payload.meta.notice,
+    /scope:"200", detail:"full", includeCrossOriginFrames:true, maxChars:\d+/,
+  );
+});
+
+test("enclosing nodes left out for room are said", async () => {
+  let node = line(900, "Deep button");
+  for (let i = 0; i < 300; i++)
+    node = { nodeId: String(500 + i), role: "region", name: `Level ${i}`, depth: 1, inViewport: true, children: [node] };
+  const out = await capture(pageCtx(longPage([node])), { maxChars: 2000, from: "900" });
+  assert.match(out.payload.meta.notice, /\d+ enclosing nodes are left out above what is shown/);
+});
+
+test("ref badges that fail leave the picture bare and the tree returned", async () => {
+  const { ctx } = makeCtx([
+    { tree: longPage(), screenshot: { format: "jpeg", dataBase64: "raw" }, cssViewport: { w: 1024, h: 768 } },
+  ]);
+  const out = await capture(ctx, { screenshot: "annotated" });
+  assert.match(out.payload.annotateError, /no ref badges/);
+  assert.equal(out.image.data, "raw");
+  assert.match(out.payload.tree, /Button number 1"/);
+});
+
+// ── an action whose changes do not fit ───────────────────────────────────────
+
+const line = (id, name) => ({
+  nodeId: String(id),
+  role: "button",
+  name,
+  depth: 1,
+  inViewport: true,
+  children: [],
+});
+const HEADER = Array.from({ length: 60 }, (_, i) => line(1000 + i, `Header item number ${i}`));
+const list = (from, word) => Array.from({ length: 100 }, (_, i) => line(from + i, `${word} result line ${i}`));
+
+/** What the auto-snapshot after an action says: the page was `before`, now `after`. */
+async function acted(before, after) {
+  const page = (children) => ({ ...longPage(), children });
+  const response = (children) => ({ tree: page(children), cssViewport: { w: 1024, h: 768 } });
+  const { ctx } = makeCtx([response(before), response(after)]);
+  await capture(ctx, { maxChars: 2000 });
+  const { payload } = await capture(ctx, { maxChars: 2000, allowDiff: true });
+  const lines = payload.tree.split("\n");
+  const outline = lines.filter((l) => !l.startsWith("NOTE: ")).join("\n");
+  assert.equal(payload.meta.mode, "full");
+  assert.ok(outline.length <= 2000);
+  return { note: lines[0], outline };
+}
+
+test("a list replaced below an unchanged header is shown, not the header", async () => {
+  const { note, outline } = await acted([...HEADER, ...list(1, "Old")], [...HEADER, ...list(300, "New")]);
+  assert.match(note, /Δ 100 added, 100 removed, 0 changed/);
+  assert.match(note, /what it added starts at from:"300"; the first node it removed was button "Old result line 0"/);
+  assert.match(outline, /New result line 0"/);
+  assert.ok(!outline.includes("Header item"));
+});
+
+test("a list updated in place below an unchanged header is shown, not the header", async () => {
+  const { note, outline } = await acted([...HEADER, ...list(1, "Old")], [...HEADER, ...list(1, "New")]);
+  assert.match(note, /Δ 0 added, 0 removed, 100 changed/);
+  assert.match(note, /what it changed at from:"1"/);
+  assert.match(outline, /New result line 0"/);
+  assert.ok(!outline.includes("Header item"));
+});
+
+test("an addition is shown, with an earlier change named beside it", async () => {
+  const after = [...HEADER, ...list(1, "Old"), ...list(300, "New")];
+  const { note, outline } = await acted([...HEADER, ...list(1, "Old")], after);
+  assert.match(note, /shown from the first change: what it added starts at from:"300"/);
+  assert.match(outline, /New result line 0"/);
+
+  const both = await acted(
+    [...HEADER, ...list(1, "Old")],
+    [line(1000, "Header item now open"), ...HEADER.slice(1), ...list(1, "Old"), ...list(300, "New")],
+  );
+  assert.match(both.note, /added starts at from:"300"; what it changed at from:"1000"/);
+  assert.match(both.outline, /Header item now open/);
+});
+
+test("a removal is said, and the page shown from the top", async () => {
+  const long = Array.from({ length: 5 }, () => HEADER).flatMap((h, k) =>
+    h.map((n) => line(Number(n.nodeId) + k * 100, n.name)),
+  );
+  const { note, outline } = await acted([...long, ...list(1, "Old")], long);
+  assert.match(note, /Δ 0 added, 100 removed, 0 changed/);
+  assert.match(note, /shown from the top: the first node it removed was button "Old result line 0" \[ref=1\]/);
+  assert.match(outline, /Header item number 0"/);
 });
 
 test("badges are asked for only where the picture shows the element", async () => {

@@ -70,6 +70,7 @@ export {
   TAKEOVER_NONCE_ENV,
 } from "./protocol";
 export { DaemonClient } from "./bridge/client";
+export { printedBy, seenUserText } from "./snapshot/seen";
 export { pageKind, reduceResult, reduceEnv } from "./bridge/other-tabs";
 export { HOST_BROWSER_START_LIMIT_MS, mayTargetEngine, targetsEngine, parseWakeUrl, wakeHostBrowser } from "./bridge/wake";
 export {

@@ -28,12 +28,14 @@
  * envelope stays JSON (invariant #30). `runUnifiedCapture` owns the decision of
  * WHEN to diff (auto-snapshot with a comparable prior tree) vs serialize full,
  * and never lets a diff be larger than the full outline (full-page navigation
- * turns over every ref) — this module just renders the delta it's handed.
+ * turns over every ref) — this module renders the delta it's handed, and says
+ * where it starts for when it is too long to print.
  */
 
 import type { PrunedNode } from "./prune";
 import { field, FIELD_CHARS, formatNodeFields, formatNodeIdentity } from "./serialize";
 import { compareRefs } from "./ref";
+import { printedBy, type Printed } from "./seen";
 
 /** Flatten a pruned tree to ref → node, skipping the synthetic root ("0"). */
 function flattenByRef(node: PrunedNode, map: Map<string, PrunedNode>): void {
@@ -91,13 +93,24 @@ function fmtValues(v?: string[]): string {
  * deliberately NOT diff-tracked — it's a rendering annotation, and row
  * add/remove lines already convey row churn.
  */
-function describeChanges(prev: PrunedNode, next: PrunedNode): string[] {
+function describeChanges(
+  prev: PrunedNode,
+  next: PrunedNode,
+): { changes: string[]; whole: string[] } {
   const out: string[] = [];
+  const whole: string[] = []; // new texts the lines give in full
+  const text = (before = "", after = ""): void => {
+    if (Math.max(before.length, after.length) <= FIELD_CHARS) whole.push(after);
+  };
   if (prev.role !== next.role) out.push(`role: ${prev.role} → ${next.role}`);
-  if (prev.name !== next.name)
+  if (prev.name !== next.name) {
     out.push(`name: ${fmtChange(prev.name, next.name)}`);
-  if (prev.value !== next.value)
+    text(prev.name, next.name);
+  }
+  if (prev.value !== next.value) {
     out.push(`value: ${fmtChange(prev.value, next.value)}`);
+    text(prev.value, next.value);
+  }
   if (prev.checked !== next.checked)
     out.push(`checked: ${fmtFlag(prev.checked)} → ${fmtFlag(next.checked)}`);
   if (Boolean(prev.selected) !== Boolean(next.selected))
@@ -110,9 +123,11 @@ function describeChanges(prev: PrunedNode, next: PrunedNode): string[] {
     out.push(`occluded: ${Boolean(prev.occluded)} → ${Boolean(next.occluded)}`);
   if (prev.level !== next.level)
     out.push(`level: ${fmtFlag(prev.level)} → ${fmtFlag(next.level)}`);
-  if (!valuesEqual(prev.values, next.values))
+  if (!valuesEqual(prev.values, next.values)) {
     out.push(`values: ${fmtValues(prev.values)} → ${fmtValues(next.values)}`);
-  return out;
+    for (const v of next.values ?? []) text("", v);
+  }
+  return { changes: out, whole };
 }
 
 // Sort by the (frameId, localId) tuple via the ref chokepoint — NOT a bare
@@ -123,24 +138,31 @@ function describeChanges(prev: PrunedNode, next: PrunedNode): string[] {
 const byRef = (a: PrunedNode, b: PrunedNode): number =>
   compareRefs(a.ref ?? "", b.ref ?? "");
 
-/** The first node, in page order, that `prev` did not have. */
-export function firstAddedRef(
-  prev: PrunedNode,
-  next: PrunedNode,
-): string | undefined {
-  const before = new Map<string, PrunedNode>();
-  const after = new Map<string, PrunedNode>();
-  flattenByRef(prev, before);
-  flattenByRef(next, after);
-  for (const ref of after.keys()) if (!before.has(ref)) return ref;
-  return undefined;
+export interface TreeDiff {
+  /** The change outline; `Δ no changes` when nothing changed. */
+  text: string;
+  /** Its first line: how much changed. */
+  header: string;
+  /**
+   * The first node, in page order, that was added, that changed, or either.
+   * The page node itself (its title) comes last: it is where every page starts.
+   */
+  firstAdded?: string;
+  firstChanged?: string;
+  first?: string;
+  /** The first node that went, as the outline names it. */
+  firstRemoved?: string;
+  /** What `text` gives in full (seen.ts). */
+  printed: Printed;
 }
 
-/**
- * Serialize the delta between two pruned trees of the same tab to the compact
- * change outline. Returns `Δ no changes` when nothing changed.
- */
+/** Just the change outline between two pruned trees of the same tab. */
 export function serializeDiff(prev: PrunedNode, next: PrunedNode): string {
+  return diffTrees(prev, next).text;
+}
+
+/** The delta between two pruned trees of the same tab. */
+export function diffTrees(prev: PrunedNode, next: PrunedNode): TreeDiff {
   const prevMap = new Map<string, PrunedNode>();
   const nextMap = new Map<string, PrunedNode>();
   flattenByRef(prev, prevMap);
@@ -148,32 +170,56 @@ export function serializeDiff(prev: PrunedNode, next: PrunedNode): string {
 
   const added: PrunedNode[] = [];
   const changed: Array<{ node: PrunedNode; changes: string[] }> = [];
+  const printed: Printed = new Map();
   for (const [ref, node] of nextMap) {
     const before = prevMap.get(ref);
     if (!before) {
       added.push(node);
+      printed.set(ref, printedBy({ ...node, children: [] }).get(ref)!);
       continue;
     }
-    const changes = describeChanges(before, node);
-    if (changes.length) changed.push({ node, changes });
+    const { changes, whole } = describeChanges(before, node);
+    if (!changes.length) continue;
+    changed.push({ node, changes });
+    printed.set(ref, whole);
   }
   const removed: PrunedNode[] = [];
   for (const [ref, node] of prevMap) {
     if (!nextMap.has(ref)) removed.push(node);
   }
 
-  if (!added.length && !removed.length && !changed.length) return "Δ no changes";
+  if (!added.length && !removed.length && !changed.length)
+    return { text: "Δ no changes", header: "Δ no changes", printed };
+
+  // Both lists are still in page order here.
+  const firstAdded = added[0]?.ref;
+  const changedRefs = changed.map((c) => c.node.ref);
+  const firstChanged = changedRefs.find((ref) => ref !== next.ref) ?? changedRefs[0];
+  let first = firstAdded ?? firstChanged;
+  for (const ref of nextMap.keys())
+    if (ref === firstAdded || (ref === firstChanged && ref !== next.ref)) {
+      first = ref;
+      break;
+    }
+  const firstRemoved = removed[0] && formatNodeIdentity(removed[0]);
 
   added.sort(byRef);
   removed.sort(byRef);
   changed.sort((a, b) => byRef(a.node, b.node));
 
-  const lines: string[] = [
-    `Δ ${added.length} added, ${removed.length} removed, ${changed.length} changed`,
-  ];
+  const header = `Δ ${added.length} added, ${removed.length} removed, ${changed.length} changed`;
+  const lines: string[] = [header];
   for (const n of added) lines.push(`+ ${formatNodeFields(n)}`);
   for (const n of removed) lines.push(`- ${formatNodeFields(n)}`);
   for (const c of changed)
     lines.push(`~ ${formatNodeIdentity(c.node)} ${c.changes.join("; ")}`);
-  return lines.join("\n");
+  return {
+    text: lines.join("\n"),
+    header,
+    firstAdded,
+    firstChanged,
+    first,
+    firstRemoved,
+    printed,
+  };
 }

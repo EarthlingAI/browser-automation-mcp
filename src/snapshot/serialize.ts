@@ -53,17 +53,31 @@ export function field(s: string, max = FIELD_CHARS): string {
   return `"${quoted(text.slice(0, end))}…" (+${text.length - end} chars)`;
 }
 
-/** A row's or list's collapsed values, bounded as a whole as well as singly. */
-function valueList(values: string[], max: number): string {
+/** The collapsed values that are printed: bounded as a whole as well as singly. */
+function listedValues(values: string[], max: number): string[] {
   const out: string[] = [];
   let used = 0;
   for (const v of values) {
-    if (used > max * 2) return `${out.join(", ")}, … (+${values.length - out.length} values)`;
+    if (used > max * 2) break;
     const shown = field(v, max);
     used += shown.length + 2; // its separator
     out.push(shown);
   }
-  return out.join(", ");
+  return out;
+}
+
+function valueList(values: string[], max: number): string {
+  const out = listedValues(values, max);
+  const rest = values.length - out.length;
+  return out.join(", ") + (rest ? `, … (+${rest} values)` : "");
+}
+
+/** The texts of a node that its line prints in full. */
+export function wholeFields(node: PrunedNode, max = FIELD_CHARS): string[] {
+  const listed = node.values && listedValues(node.values, max).length;
+  return [node.name, node.value, ...(node.values ?? []).slice(0, listed)].filter(
+    (s): s is string => !!s && s.replace(/\s+/g, " ").trim().length <= max,
+  );
 }
 
 /**
@@ -123,7 +137,7 @@ function serializeNode(
   out: string[],
   max: number,
 ): void {
-  out.push(`${"  ".repeat(depth)}- ${formatNodeFields(node, max)}`);
+  out.push(`${"  ".repeat(depth)}- ${formatNodeFields(node, node.fieldChars ?? max)}`);
   if (node.children) {
     for (const child of node.children) serializeNode(child, depth + 1, out, max);
   }

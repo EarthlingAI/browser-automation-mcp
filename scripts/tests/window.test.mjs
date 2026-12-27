@@ -144,3 +144,96 @@ test("a table says how many of its rows are shown; a nested table's rows are its
   assert.ok(byRef.get("inner").rowsShown.shown < 20);
   assert.ok(serializeTree(out.tree).length <= 600, "the rows note is inside the budget");
 });
+
+// ── the budget holds whatever one node says ──────────────────────────────────
+
+const leaf = (ref, over = {}) => ({ ref, role: "text", name: ref, ...over });
+const deep = (levels, name, child) =>
+  Array.from({ length: levels }).reduceRight(
+    (inner, _, i) => ({ ref: `d${i}`, role: "region", name: name(i), children: [inner] }),
+    child,
+  );
+
+const HOSTILE = {
+  "one text longer than any budget": leaf("x", { name: "word ".repeat(30_000) }),
+  "a long name and a long value": leaf("x", {
+    role: "textbox",
+    name: "n".repeat(5000),
+    value: "v ".repeat(5000),
+  }),
+  "text that doubles when quoted": leaf("x", { name: '"'.repeat(9000) }),
+  "text of surrogate pairs": leaf("x", { name: "😀".repeat(9000) }),
+  "many collapsed values": leaf("x", {
+    role: "row",
+    values: Array.from({ length: 5000 }, (_, i) => `value ${i}`),
+  }),
+  "one long value among many": leaf("x", {
+    role: "row",
+    values: ["a", "b".repeat(20_000), "c"],
+  }),
+  "deep ancestors with long names": deep(12, () => "ancestor ".repeat(100), leaf("x")),
+  "ancestors deeper than the budget": deep(400, (i) => `level ${i}`, leaf("x")),
+  "both at once": deep(60, () => "a".repeat(500), leaf("x", { name: "z ".repeat(60_000) })),
+};
+
+for (const [what, node] of Object.entries(HOSTILE)) {
+  test(`the outline stays inside its budget and reading goes on: ${what}`, () => {
+    const tree = {
+      ref: "r",
+      role: "WebArea",
+      name: "Title ".repeat(1000),
+      children: [leaf("first"), node, leaf("last")],
+    };
+    const all = refs(tree);
+    for (const maxChars of [2000, 2777, 25_000, 100_000])
+      for (const fieldChars of [1000, maxChars]) {
+        const label = `maxChars ${maxChars}, fieldChars ${fieldChars}`;
+        const read = [];
+        let from;
+        for (let part = 0; part <= all.length; part++) {
+          const out = windowTree(tree, { maxChars, fieldChars, from });
+          const text = serializeTree(out.tree, fieldChars);
+          assert.ok(text.length <= maxChars, `${label}: ${text.length}`);
+          const shown = refs(out.tree);
+          for (const ref of shown) assert.ok(text.includes(`[ref=${ref}]`), `${label}: ${ref}`);
+          if (from) assert.ok(shown.includes(from), `${label}: ${from} is shown`);
+          read.push(...(from ? shown.slice(shown.indexOf(from)) : shown));
+          const next = out.truncated?.continue_from;
+          if (!next) {
+            from = undefined;
+            break;
+          }
+          assert.notEqual(next, from, `${label}: no progress at ${next}`);
+          from = next;
+        }
+        assert.equal(from, undefined, `${label}: finishes`);
+        assert.deepEqual(read, all, `${label}: every node once`);
+      }
+  });
+}
+
+test("a node too long for the budget is named", () => {
+  const tree = { ref: "r", role: "WebArea", children: [leaf("x", { name: "word ".repeat(3000) })] };
+  assert.equal(windowTree(tree, { maxChars: 2000, fieldChars: 2000, from: "x" }).cut, "x");
+});
+
+test("a budget of exactly the outline's length shows all of it", () => {
+  const tree = { ref: "r", role: "WebArea", children: [{ ref: "t", role: "table", children: [leaf("x", { role: "row" })] }] };
+  const text = serializeTree(tree);
+  assert.equal(windowTree(tree, { maxChars: text.length }).tree, tree);
+  assert.ok(windowTree(tree, { maxChars: text.length - 1 }).truncated);
+});
+
+test("ancestors left out for room are counted, and the page stays", () => {
+  const tree = {
+    ref: "r",
+    role: "WebArea",
+    name: "Page",
+    children: [deep(400, (i) => `level ${i}`, leaf("x"))],
+  };
+  const out = windowTree(tree, { maxChars: 2000, from: "x" });
+  const shown = refs(out.tree);
+  assert.equal(shown[0], "r");
+  assert.deepEqual(shown.slice(-2), ["d399", "x"], "the nearest are kept");
+  assert.equal(out.skipped, refs(tree).length - shown.length);
+});

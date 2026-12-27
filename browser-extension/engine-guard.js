@@ -41,7 +41,7 @@ export const USER_HELD = "user_held";
 // page-side state; background.js wires the actions). These are its outcomes.
 /** The action's target is the field the user is typing in. */
 export const USER_TYPING_HERE = "user_typing_here";
-/** A replace on a field the user typed into after the agent's last snapshot. */
+/** A replace on a field holding text the user typed that the agent was not shown. */
 export const USER_TEXT_UNSEEN = "user_text_unseen";
 /** The page did not take the agent's text while the user's focus was kept. */
 export const NOT_TAKEN = "not_taken";
@@ -51,16 +51,25 @@ export const USER_TYPING_ELSEWHERE = "user_typing_elsewhere";
 export const SHARED_FOCUS_MESSAGES = {
   [USER_TYPING_HERE]: "The user is typing in this field; use another field or ask them.",
   [USER_TEXT_UNSEEN]:
-    "The user has typed in this field since your last snapshot; take a snapshot to see it before replacing it.",
+    "This field holds text the user may have typed, and you have not been shown all of it as it is now. Read it whole, in one result, before replacing it: call browser_snapshot with {scope}, and a larger maxChars if it is cut. Or use append:true to add to it. That is the only way, unless the user clears it, when the field is too long for any snapshot, or when this refusal comes back after one result showed it whole: some of its text is then hidden on the page.",
   [NOT_TAKEN]:
     "The page did not take the text while the user was using another field. Take a snapshot to see the field, then type again (trusted:true if the page ignores ordinary typing), or ask the user.",
   [USER_TYPING_ELSEWHERE]:
     "The user is typing elsewhere on this page, and this field is inside an embedded frame that cannot be typed into without taking their typing; use a field outside the frame or ask the user.",
 };
 
-/** The refusal or failure for a shared-focus outcome kind. */
-export function sharedFocusError(kind) {
-  return guardError(kind, SHARED_FOCUS_MESSAGES[kind] ?? String(kind));
+/**
+ * The refusal or failure for a shared-focus outcome kind. `ref` names the
+ * whole field, which the ref the agent typed into may be only a part of.
+ */
+export function sharedFocusError(kind, ref) {
+  const scope = ref
+    ? `scope:"${ref}"${ref.includes(":") ? " and includeCrossOriginFrames:true" : ""}`
+    : "scope set to its ref";
+  return guardError(
+    kind,
+    (SHARED_FOCUS_MESSAGES[kind] ?? String(kind)).replace("{scope}", scope),
+  );
 }
 
 /**
