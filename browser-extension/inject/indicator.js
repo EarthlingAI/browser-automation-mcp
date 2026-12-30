@@ -192,7 +192,6 @@
   }
 
   let state = { state: "released", agentLabel: undefined };
-  let acting = false;
   let actingLingerTimer = null;
   let faviconPulseTimer = null;
   let faviconPulsePhase = 0;
@@ -266,37 +265,25 @@
 
   // Three-node triangle with edges that draw in/out in sequence — ported from ui/ConstellationIndicator.
   function buildConstellationSvg(size) {
-    const NS = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(NS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("width", String(size));
-    svg.setAttribute("height", String(size));
-    svg.setAttribute("aria-hidden", "true");
-    svg.classList.add("constellation");
+    const svg = svgEl("svg", {
+      viewBox: "0 0 24 24",
+      width: size,
+      height: size,
+      "aria-hidden": "true",
+      class: "constellation",
+    });
 
-    const defs = document.createElementNS(NS, "defs");
-    const edgeGrad = document.createElementNS(NS, "linearGradient");
-    edgeGrad.setAttribute("id", "mcp-edge");
-    edgeGrad.setAttribute("x1", "0");
-    edgeGrad.setAttribute("y1", "0");
-    edgeGrad.setAttribute("x2", "1");
-    edgeGrad.setAttribute("y2", "1");
-    appendStop(edgeGrad, "0%", `rgba(${BRAND}, 1)`);
-    appendStop(edgeGrad, "100%", `rgba(255, 220, 230, 0.85)`);
-    defs.appendChild(edgeGrad);
+    const defs = svgEl("defs", {}, svg);
+    const edgeAttrs = { id: "mcp-edge", x1: 0, y1: 0, x2: 1, y2: 1 };
+    const edgeGrad = svgEl("linearGradient", edgeAttrs, defs);
+    svgEl("stop", { offset: "0%", "stop-color": `rgba(${BRAND}, 1)` }, edgeGrad);
+    svgEl("stop", { offset: "100%", "stop-color": "rgba(255, 220, 230, 0.85)" }, edgeGrad);
+    const nodeAttrs = { id: "mcp-node", cx: 0.5, cy: 0.5, r: 0.5 };
+    const nodeGrad = svgEl("radialGradient", nodeAttrs, defs);
+    svgEl("stop", { offset: "0%", "stop-color": "#fff" }, nodeGrad);
+    svgEl("stop", { offset: "100%", "stop-color": `rgba(${BRAND}, 1)` }, nodeGrad);
 
-    const nodeGrad = document.createElementNS(NS, "radialGradient");
-    nodeGrad.setAttribute("id", "mcp-node");
-    nodeGrad.setAttribute("cx", "0.5");
-    nodeGrad.setAttribute("cy", "0.5");
-    nodeGrad.setAttribute("r", "0.5");
-    appendStop(nodeGrad, "0%", "#fff");
-    appendStop(nodeGrad, "100%", `rgba(${BRAND}, 1)`);
-    defs.appendChild(nodeGrad);
-    svg.appendChild(defs);
-
-    const g = document.createElementNS(NS, "g");
-    g.classList.add("constellation-group");
+    const g = svgEl("g", { class: "constellation-group" }, svg);
     g.style.transformOrigin = "12px 12px";
 
     const nodes = [
@@ -304,49 +291,35 @@
       [19, 8],
       [12, 20],
     ];
-    const edges = [
-      [nodes[0][0], nodes[0][1], nodes[1][0], nodes[1][1]],
-      [nodes[1][0], nodes[1][1], nodes[2][0], nodes[2][1]],
-      [nodes[2][0], nodes[2][1], nodes[0][0], nodes[0][1]],
-    ];
-
-    edges.forEach(([x1, y1, x2, y2], i) => {
-      const line = document.createElementNS(NS, "line");
-      line.setAttribute("x1", String(x1));
-      line.setAttribute("y1", String(y1));
-      line.setAttribute("x2", String(x2));
-      line.setAttribute("y2", String(y2));
-      line.setAttribute("stroke", "url(#mcp-edge)");
-      line.setAttribute("stroke-width", "2.2");
-      line.setAttribute("stroke-linecap", "round");
-      line.setAttribute("stroke-dasharray", "24");
-      line.classList.add("constellation-edge");
-      line.style.animationDelay = `${i * 0.6}s`;
-      g.appendChild(line);
+    nodes.forEach(([x1, y1], i) => {
+      const [x2, y2] = nodes[(i + 1) % nodes.length];
+      const attrs = {
+        x1,
+        y1,
+        x2,
+        y2,
+        stroke: "url(#mcp-edge)",
+        "stroke-width": 2.2,
+        "stroke-linecap": "round",
+        "stroke-dasharray": 24,
+        class: "constellation-edge",
+      };
+      svgEl("line", attrs, g).style.animationDelay = `${i * 0.6}s`;
     });
-
     nodes.forEach(([cx, cy], i) => {
-      const c = document.createElementNS(NS, "circle");
-      c.setAttribute("cx", String(cx));
-      c.setAttribute("cy", String(cy));
-      c.setAttribute("r", "3.4");
-      c.setAttribute("fill", "url(#mcp-node)");
-      c.classList.add("constellation-node");
+      const attrs = { cx, cy, r: 3.4, fill: "url(#mcp-node)", class: "constellation-node" };
+      const c = svgEl("circle", attrs, g);
       c.style.transformOrigin = `${cx}px ${cy}px`;
       c.style.animationDelay = `${i * 0.25}s`;
-      g.appendChild(c);
     });
-
-    svg.appendChild(g);
     return svg;
   }
 
-  function appendStop(parent, offset, color) {
-    const NS = "http://www.w3.org/2000/svg";
-    const stop = document.createElementNS(NS, "stop");
-    stop.setAttribute("offset", offset);
-    stop.setAttribute("stop-color", color);
-    parent.appendChild(stop);
+  function svgEl(tag, attrs, parent) {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attrs)) n.setAttribute(name, value);
+    parent?.appendChild(n);
+    return n;
   }
 
   function el(tag, cls) {
@@ -358,15 +331,15 @@
   // ─── lease state ──────────────────────────────────────────────
 
   function onLease() {
-    setGlow("idle");
+    showGlow();
     showHud();
     setPillTitle();
     applyFavicon(false);
   }
 
   function onRelease(prev) {
-    setGlow("none");
-    actingClear();
+    hideGlow();
+    clearActingLinger();
     stopFaviconPulse();
     restoreFavicon();
     if (prev && prev.state === "leased") {
@@ -380,12 +353,8 @@
   // ─── action edges ─────────────────────────────────────────────
 
   function onActionStart(evt) {
-    acting = true;
-    if (actingLingerTimer) {
-      clearTimeout(actingLingerTimer);
-      actingLingerTimer = null;
-    }
-    setGlow("acting");
+    clearActingLinger();
+    showGlow();
     startFaviconPulse();
     const target = resolveTarget(evt.ref);
     if (target) {
@@ -405,11 +374,17 @@
       tag: target?.tag || "",
     });
     actingLingerTimer = setTimeout(() => {
-      acting = false;
       actingLingerTimer = null;
       stopFaviconPulse();
-      if (state.state === "leased") setGlow("idle");
+      if (state.state === "leased") showGlow();
     }, ACTING_LINGER_MS);
+  }
+
+  function clearActingLinger() {
+    if (actingLingerTimer) {
+      clearTimeout(actingLingerTimer);
+      actingLingerTimer = null;
+    }
   }
 
   function resolveTarget(ref) {
@@ -423,17 +398,12 @@
 
   // ─── glow ─────────────────────────────────────────────────────
 
-  function setGlow(mode) {
-    if (mode === "none") glow.classList.add("hidden");
-    else glow.classList.remove("hidden");
+  function showGlow() {
+    glow.classList.remove("hidden");
   }
 
-  function actingClear() {
-    if (actingLingerTimer) {
-      clearTimeout(actingLingerTimer);
-      actingLingerTimer = null;
-    }
-    acting = false;
+  function hideGlow() {
+    glow.classList.add("hidden");
   }
 
   // ─── ripple + outline ─────────────────────────────────────────
@@ -688,7 +658,6 @@
     stopFaviconPulse();
     restoreFavicon();
     host?.remove();
-    globalThis.__mcpIndicatorLoaded = false;
   }
 
   // ─── utils ────────────────────────────────────────────────────

@@ -22,7 +22,6 @@
   const HELPERS_VERSION = 17;
   if (globalThis.__mcpHelpersVersion === HELPERS_VERSION) return;
   globalThis.__mcpHelpersVersion = HELPERS_VERSION;
-  globalThis.__mcpHelpersLoaded = true;
 
   const NATIVE_ROLES = {
     A: "link",
@@ -831,10 +830,15 @@
   // (viewed or not): trusted pointer/key events then are the agent's CDP input.
   let inBracket = false;
 
+  /** The element a user event landed on, inside open shadow roots too. */
+  function eventElement(e) {
+    const node = (e.composedPath && e.composedPath()[0]) || e.target;
+    return node && node.nodeType !== 1 ? node.parentElement : node;
+  }
+
   function onUserInput(e) {
     if (!e.isTrusted || syncActing) return;
-    let node = (e.composedPath && e.composedPath()[0]) || e.target;
-    if (node && node.nodeType !== 1) node = node.parentElement;
+    const node = eventElement(e);
     if (!node) return;
     const el = editingHost(node);
     // The agent's own trusted insert, between shared_begin and shared_end.
@@ -855,8 +859,7 @@
   function onUserPointerOrKey(e) {
     if (!e.isTrusted || syncActing || inBracket) return;
     userEventGen++;
-    let node = (e.composedPath && e.composedPath()[0]) || e.target;
-    if (node && node.nodeType !== 1) node = node.parentElement;
+    const node = eventElement(e);
     const doc = node && node.ownerDocument;
     if (!doc) return;
     const v = live(virtualFocus.get(doc));
@@ -1088,21 +1091,32 @@
     return root;
   };
 
-  function dispatchMouse(el, type, opts = {}) {
-    const rect = el.getBoundingClientRect();
-    const ev = new MouseEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
-      button: opts.button === "right" ? 2 : opts.button === "middle" ? 1 : 0,
+  function modifierFlags(opts) {
+    return {
       ctrlKey: !!opts.modifiers?.includes("Control"),
       shiftKey: !!opts.modifiers?.includes("Shift"),
       altKey: !!opts.modifiers?.includes("Alt"),
       metaKey: !!opts.modifiers?.includes("Meta"),
+    };
+  }
+
+  function dispatchMouse(el, type, opts = {}) {
+    const { x, y } = centerOf(el);
+    const ev = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+      button: opts.button === "right" ? 2 : opts.button === "middle" ? 1 : 0,
+      ...modifierFlags(opts),
     });
     el.dispatchEvent(ev);
+  }
+
+  function fireInputAndChange(el) {
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   function actClick(opts) {
@@ -1119,6 +1133,8 @@
     return { clicked: opts.ref };
   }
 
+  /** @typedef {HTMLElement & { value?: string; select?: () => void; setSelectionRange?: (start: number, end: number) => void }} Typable */
+
   /**
    * The typable element for a ref: the ref itself, or — when the ref points
    * at a wrapper — its first typable descendant (contenteditable, <input>,
@@ -1128,10 +1144,7 @@
   function typeTarget(opts) {
     const raw = findByRef(opts.ref);
     if (!raw) return { error: `ref ${opts.ref} not found` };
-    let el =
-      /** @type {HTMLElement & { value?: string; select?: () => void; setSelectionRange?: (start: number, end: number) => void }} */ (
-        raw
-      );
+    let el = /** @type {Typable} */ (raw);
     if (
       !el.isContentEditable &&
       !("value" in el && typeof el.value === "string")
@@ -1139,11 +1152,7 @@
       const inner = el.querySelector?.(
         '[contenteditable="true"], [contenteditable=""], textarea, input:not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox]):not([type=radio])',
       );
-      if (inner)
-        el =
-          /** @type {HTMLElement & { value?: string; select?: () => void; setSelectionRange?: (start: number, end: number) => void }} */ (
-            inner
-          );
+      if (inner) el = /** @type {Typable} */ (inner);
     }
     const hasValue = "value" in el && typeof el.value === "string";
     const editable = el.isContentEditable;
@@ -1198,8 +1207,7 @@
       if (!ok && opts.append) el.append(opts.text);
       else if (!ok) el.textContent = opts.text;
     }
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    fireInputAndChange(el);
     const out = /** @type {any} */ ({ typed: opts.text });
     if (shared && (!opts.append || !before.trim())) noteOwnText(el, opts.text);
     if (saved) {
@@ -1374,10 +1382,7 @@
       cancelable: true,
       key,
       code: key,
-      ctrlKey: !!opts.modifiers?.includes("Control"),
-      shiftKey: !!opts.modifiers?.includes("Shift"),
-      altKey: !!opts.modifiers?.includes("Alt"),
-      metaKey: !!opts.modifiers?.includes("Meta"),
+      ...modifierFlags(opts),
     };
     let target = document.activeElement || document.body;
     // Shared page with the user's focus in a field: the key goes to the
@@ -1397,77 +1402,68 @@
     const startedAt = Date.now();
     const deadline = startedAt + (opts.timeout || 10_000);
     const pollMs = opts.pollIntervalMs ?? 100;
-    if (opts.selector) {
-      // Sync-first check: if the element is already in the DOM at call time,
-      // return immediately. Without this, the poll loop sleeps 100ms before
-      // ever looking — which makes wait_for race with helper re-injection and
-      // miss already-present elements (root cause of Issue #8).
-      if (document.querySelector(opts.selector))
-        return { met: true, found: opts.selector, elapsedMs: 0 };
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, pollMs));
-        if (document.querySelector(opts.selector))
-          return {
-            met: true,
-            found: opts.selector,
-            elapsedMs: Date.now() - startedAt,
-          };
-      }
+    const { selector, condition } = opts;
+    if (!selector && !condition) {
+      await new Promise((r) => setTimeout(r, opts.timeout || 100));
       return {
-        met: false,
-        error: `selector ${opts.selector} not found within timeout`,
+        met: true,
+        waited: opts.timeout,
         elapsedMs: Date.now() - startedAt,
       };
     }
-    if (opts.condition) {
-      // Helper-contract completeness: an in-page caller invoking
-      // __mcpAct("wait_for", {condition}) directly still works. The
-      // bridge's normal path NEVER reaches here — background.js::dispatchInner
-      // intercepts condition mode and routes through chrome.debugger
-      // Runtime.evaluate, which bypasses strict-CSP sites' unsafe-eval
-      // rejection of `new Function(...)`.
-      let lastValue;
-      let lastError;
-      const evalOnce = () => {
-        try {
-          // eslint-disable-next-line no-new-func
-          const fn = new Function(
-            `return (function(){ return (${opts.condition}); })();`,
-          );
-          const v = fn();
-          lastValue = v;
-          return v;
-        } catch (e) {
-          lastError = e && e.message ? e.message : String(e);
-          return undefined;
-        }
-      };
-      const v0 = evalOnce();
-      if (v0) {
-        return { met: true, value: v0, elapsedMs: 0 };
+    // Helper-contract completeness: an in-page caller invoking
+    // __mcpAct("wait_for", {condition}) directly still works. The
+    // bridge's normal path NEVER reaches here — background.js::dispatchInner
+    // intercepts condition mode and routes through chrome.debugger
+    // Runtime.evaluate, which bypasses strict-CSP sites' unsafe-eval
+    // rejection of `new Function(...)`.
+    let lastValue;
+    let lastError;
+    const check = () => {
+      if (selector) return document.querySelector(selector);
+      try {
+        // eslint-disable-next-line no-new-func
+        const fn = new Function(
+          `return (function(){ return (${condition}); })();`,
+        );
+        return (lastValue = fn());
+      } catch (e) {
+        lastError = e && e.message ? e.message : String(e);
+        return undefined;
       }
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, pollMs));
-        const v = evalOnce();
-        if (v) {
-          return { met: true, value: v, elapsedMs: Date.now() - startedAt };
-        }
-      }
-      return {
-        met: false,
-        value: lastValue,
-        error: lastError
-          ? `predicate threw: ${lastError}`
-          : `predicate did not become truthy within timeout`,
-        elapsedMs: Date.now() - startedAt,
-      };
-    }
-    await new Promise((r) => setTimeout(r, opts.timeout || 100));
-    return {
-      met: true,
-      waited: opts.timeout,
-      elapsedMs: Date.now() - startedAt,
     };
+    // Sync-first check: if the element is already in the DOM at call time,
+    // return immediately. Without this, the poll loop sleeps 100ms before
+    // ever looking — which makes wait_for race with helper re-injection and
+    // miss already-present elements (root cause of Issue #8).
+    let hit = check();
+    const metAtOnce = !!hit;
+    while (!hit && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollMs));
+      hit = check();
+    }
+    const elapsedMs = metAtOnce ? 0 : Date.now() - startedAt;
+    if (selector)
+      return hit
+        ? { met: true, found: selector, elapsedMs }
+        : { met: false, error: `selector ${selector} not found within timeout`, elapsedMs };
+    if (hit) return { met: true, value: hit, elapsedMs };
+    const error = lastError
+      ? `predicate threw: ${lastError}`
+      : `predicate did not become truthy within timeout`;
+    return { met: false, value: lastValue, error, elapsedMs };
+  }
+
+  /** A DataTransfer holding the files of `opts.files`. */
+  function fileTransfer(opts) {
+    const dt = new DataTransfer();
+    for (const f of opts.files) {
+      const bin = atob(f.dataBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      dt.items.add(new File([bytes], f.name, { type: f.mimeType }));
+    }
+    return dt;
   }
 
   function actUpload(opts) {
@@ -1492,16 +1488,8 @@
       return {
         error: `${opts.selector ? `selector ${opts.selector}` : `ref ${opts.ref}`} is not a file input`,
       };
-    const dt = new DataTransfer();
-    for (const f of opts.files) {
-      const bin = atob(f.dataBase64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      dt.items.add(new File([bytes], f.name, { type: f.mimeType }));
-    }
-    el.files = dt.files;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.files = fileTransfer(opts).files;
+    fireInputAndChange(el);
     return { uploaded: opts.files.map((f) => f.name), ref: opts.ref };
   }
 
@@ -1568,17 +1556,7 @@
     // A real DragEvent carrying a DataTransfer drives HTML5 DnD-API listeners.
     let ev;
     try {
-      ev = new DragEvent(type, {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        view: window,
-        clientX: x,
-        clientY: y,
-        screenX: x,
-        screenY: y,
-        dataTransfer,
-      });
+      ev = new DragEvent(type, { ...mouseInit(x, y), dataTransfer });
     } catch {
       // Some engines reject a dataTransfer init on DragEvent — fall back to a
       // MouseEvent with the dataTransfer pinned on as an own property.
@@ -1637,18 +1615,13 @@
   function actDrop(opts) {
     const tgt = findByRef(opts.ref);
     if (!tgt) return { error: `ref ${opts.ref} not found` };
-    const dt = new DataTransfer();
-    for (const f of opts.files || []) {
-      const bin = atob(f.dataBase64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      dt.items.add(new File([bytes], f.name, { type: f.mimeType }));
-    }
+    const files = opts.files || [];
+    const dt = fileTransfer({ files });
     const t = centerOf(tgt);
     fireDrag(tgt, "dragenter", dt, t.x, t.y);
     fireDrag(tgt, "dragover", dt, t.x, t.y);
     fireDrag(tgt, "drop", dt, t.x, t.y);
-    return { dropped: (opts.files || []).map((f) => f.name), ref: opts.ref };
+    return { dropped: files.map((f) => f.name), ref: opts.ref };
   }
 
   function runAct(kind, opts) {
