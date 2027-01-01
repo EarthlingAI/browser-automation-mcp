@@ -54,7 +54,7 @@ List open tabs in every browser this session can reach (or one, with `browser`).
 | Parameter | Type   | Default  | Description                                       |
 | --------- | ------ | -------- | ------------------------------------------------- |
 | `query`   | string | —        | Substring filter on the full title/URL, which the result does not show (case-insensitive). |
-| `browser` | enum   | —        | Narrow to `"chrome"` (the user's Chrome) or `"engine"` (a browser run by the host application). Omit for every reachable browser. See [Two browsers](#two-browsers). |
+| `browser` | enum   | —        | Narrow to `"user"` (the user's own browser) or `"engine"` (a browser run by the host application). Omit for every reachable browser. See [Two browsers](#two-browsers). |
 
 #### `browser_open_tab`
 
@@ -66,7 +66,7 @@ Open a URL in a new tab and auto-claim the lease. Defaults to background — nev
 | `background` | boolean | `true`  | Open without raising the browser window or activating the tab. |
 | `windowId`   | int     | —       | Open the tab in this existing window (from `browser_list_tabs`) instead of the current one. |
 | `incognito`  | boolean | `false` | Open in an incognito window. Fails with an honest error if the extension isn't allowed in incognito (spanning mode can't script an incognito frame); the half-created window is removed, not leaked. The engine browser has no incognito. |
-| `browser`    | enum    | the server's default | `"chrome"` \| `"engine"` \| `"auto"` (chrome while its extension is connected, else engine). Omitted: `BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER` (default `auto`); with `chrome` there and Chrome not connected the call fails plainly and nothing opens in the engine browser. |
+| `browser`    | enum    | the server's default | `"user"` \| `"engine"` \| `"auto"` (the user's browser while its extension is connected, else engine). Omitted: `BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER` (default `auto`); with `user` there and the user's browser not connected the call fails plainly and nothing opens in the engine browser. |
 | `show`       | boolean | `false` | Show the page to the user. Engine browser: shown in the host application's viewer without taking focus. Chrome: the tab opens active (same as `background:false`). At `auto`, `show:true` picks the engine browser when this bridge has one and it is connected, else Chrome. |
 
 Returns `{ id, url, title, browser, navigated, settledAt, previousActiveTab, incognito }` — `navigated:false` signals the SPA dropped the requested URL to its root. In the engine browser the host application opens the page (under its own tab cap) and the extension never calls `chrome.tabs.create`.
@@ -511,9 +511,9 @@ The daemon auto-spawns from the first bridge that finds the port unbound, throug
 
 ### Two browsers
 
-The same tools drive two kinds of browser:
+The same tools drive two kinds of browser. Agents and the default-browser setting name them by whose they are, `"user"` and `"engine"`; the keys below are what the bridge, daemon and extension use between themselves. The user's browser keeps the key `chrome` there whichever brand it is, because every bridge on a machine shares one daemon and that key changes only with a protocol version. `src/bridge/meta.ts` (`wireBrowser`, `agentTab`) is the only crossing, so no tool schema, description or result shows `chrome` as a browser name.
 
-- **`chrome`** — the user's own Chrome with the installed extension, dialling the classic relay `ws://127.0.0.1:9223` (no query, or `?browser=chrome`). Unchanged.
+- **`chrome`** — the user's own browser (Chrome, Edge or another Chromium-family browser) with the installed extension, dialling the classic relay `ws://127.0.0.1:9223` (no query, or `?browser=chrome`). Unchanged.
 - **`engine:<hostBrowserId>`** — a browser run by the host application that embeds this server, loading a byte copy of `browser-extension/` plus the host-written files below. It dials the **host relay** (default `9224`, `BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT`) as `?browser=engine:<hostBrowserId>`. Only a versioned daemon opens that port, so an old daemon never answers a host browser, and a host browser can never replace the user's Chrome socket (each relay refuses the other kind at the upgrade; both are Origin-gated).
 
 A bridge reaches the host browser only when it runs with `BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID`; only then do the server instructions mention it.
@@ -827,7 +827,7 @@ Lease state lives only in the daemon's memory and is lost on respawn (a protocol
 
 The MV3 service worker idle-dies after ~30s of inactivity. A `chrome.alarms` keepalive heartbeat fires every 24s to stay under that threshold — without it the first call after even brief idle would return `extension not connected` even though everything is healthy.
 
-If the SW wakes mid-call, the bridge transparently retries once after ~500 ms on `extension not connected` errors. If the retry also fails, the error propagates with `recovery` and `hint` fields carrying `"extension not connected — reload the Browser Automation Bridge extension at chrome://extensions"`, enriched with the last observed disconnect cause and its age (e.g. `last disconnect 3m ago: code 1001`) so a wedged state is diagnosable without log access. The same hint covers user-initiated states (extension manually disabled at `chrome://extensions`).
+If the SW wakes mid-call, the bridge transparently retries once after ~500 ms on `extension not connected` errors. If the retry also fails, the error propagates with `recovery` and `hint` fields carrying `"extension not connected — reload the Browser Automation Bridge extension on the extensions page of the user's browser (chrome://extensions, or edge://extensions in Edge)"`, enriched with the last observed disconnect cause and its age (e.g. `last disconnect 3m ago: code 1001`) so a wedged state is diagnosable without log access. The same hint covers user-initiated states (extension manually disabled on the browser's extensions page). Nothing is connected when the hint is sent, so it cannot name the browser's brand and gives both common pages.
 
 ### Liveness journal
 
@@ -839,13 +839,13 @@ Tool responses are lean single-line JSON. List-style tools (`browser_list_tabs`,
 
 ### Automation-run surface member (reserved first member)
 
-Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in Chrome · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
+Every tool result's JSON object — success **and** error — begins with a reserved `surface` member. A host UI reads it to coalesce consecutive browser-automation tool calls into one human-readable "automation run" bubble ("Working in the browser · Snapshot…"). The contract is server-name-agnostic: a server opts in purely by emitting this member. It rides in-band as the **first member of the object** because the Claude Agent SDK drops result-level `_meta`/`structuredContent`, so the result's text content is the only channel that survives.
 
 ```jsonc
 {
   "surface": {
     "kind": "automation",          // always "automation"
-    "app": "Chrome",               // always "Chrome"
+    "app": "the browser",          // always this: a result does not say which browser or brand ran it
     "action": "snapshot",          // static per tool: navigate | click | type | scroll |
                                    //   key | snapshot | tab | upload | wait | other
     "screenshot": "C:\\...\\shot.jpg" // absolute path, ONLY when save_to_path wrote a file
@@ -889,7 +889,7 @@ Every tool result's JSON object — success **and** error — begins with a rese
 **Success (primitive from `browser_evaluate`):**
 
 ```json
-{ "surface": { "kind": "automation", "app": "Chrome", "action": "other" }, "result": "https://example.com/page" }
+{ "surface": { "kind": "automation", "app": "the browser", "action": "other" }, "result": "https://example.com/page" }
 ```
 
 The wrapper detects primitives and arrays and wraps them under `result` rather than spreading (spreading `"abc"` produces `{0:"a",1:"b",2:"c"}`) — and this wrap is also what lets the reserved `surface` member lead an object even when the payload is a bare string.
@@ -977,12 +977,12 @@ Save errors are non-fatal — the image still returns inline; the failure surfac
 {
   "error": "extension not connected",
   "kind": "extension_disconnected",
-  "recovery": "extension not connected — reload the Browser Automation Bridge extension at chrome://extensions",
-  "hint": "extension not connected — reload the Browser Automation Bridge extension at chrome://extensions"
+  "recovery": "extension not connected — reload the Browser Automation Bridge extension on the extensions page of the user's browser (chrome://extensions, or edge://extensions in Edge)",
+  "hint": "extension not connected — reload the Browser Automation Bridge extension on the extensions page of the user's browser (chrome://extensions, or edge://extensions in Edge)"
 }
 ```
 
-The hint is a single universal string — the same message covers SW idle-death, user-initiated disable, and any other disconnect state. The bridge's transparent retry handles the cold-wake case; if the retry also fails, the agent surfaces this message and the user reloads the extension at `chrome://extensions`.
+The hint is a single universal string — the same message covers SW idle-death, user-initiated disable, and any other disconnect state. The bridge's transparent retry handles the cold-wake case; if the retry also fails, the agent surfaces this message and the user reloads the extension on their browser's extensions page.
 
 ## Environment variables
 
@@ -996,7 +996,7 @@ The hint is a single universal string — the same message covers SW idle-death,
 | `BROWSER_AUTOMATION_MCP_RELAY_PORT`   | `9223`                                                        | Override the daemon ↔ extension WebSocket port. **Also update the chrome URL in `daemonUrl()` in `browser-extension/background.js` if you change this** — the unpacked extension cannot read process env vars. |
 | `BROWSER_AUTOMATION_MCP_ENGINE_RELAY_PORT` | `9224`                                                   | Daemon: port host-browser extensions dial (`?browser=engine:<hostBrowserId>`). The host writes the same port into its copy's `host.json` (`relayPort`). |
 | `BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID` | —                                                          | Bridge only: the host browser identity, unlocking `engine:<id>` and the two-browser server instructions. Absent = the user's Chrome only. |
-| `BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER` | `auto`                                                    | Bridge only: where a `browser_open_tab` that names no `browser` goes — `auto` (chrome while connected, else the host browser), `chrome` (never falls back; fails plainly when Chrome is not connected) or `engine` (needs a host browser id). Any other value stops the bridge at startup with a plain error. |
+| `BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER` | `auto`                                                    | Bridge only: where a `browser_open_tab` that names no `browser` goes — `auto` (the user's browser while connected, else the host browser), `user` (the user's own browser; never falls back, fails plainly when it is not connected) or `engine` (needs a host browser id). Any other value stops the bridge at startup with a plain error. |
 | `BROWSER_AUTOMATION_MCP_HOST_WAKE_URL` | —                                                            | Bridge only, with a host browser id: the host's loopback http(s) route that starts its browser on demand (see *Host browser contract*, Wake). Absent = never woken. |
 | `BROWSER_EXTENSION_TAB_GROUP_LABEL`   | `Automation`                                                  | Brand prefix used in the Chrome tab-group title when an agent claims a tab (e.g. `"Acme — Alice"`). Daemon reads at startup and stamps it onto every `IndicatorState`, so the same generic MCP can ship under host-specific branding without forking the extension. |
 | `MCP_HOST_DISPATCHER`                 | (injected by host)                                            | Host's MCP dispatcher — a plain executable path or a JSON argv prefix (leading `[`) — used for daemon re-exec when the entry isn't on disk. |

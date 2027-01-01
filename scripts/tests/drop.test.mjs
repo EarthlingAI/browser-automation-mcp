@@ -77,7 +77,7 @@ test("drop reads files off disk and forwards a drop ExtCommand", async () => {
     assert.deepEqual(Object.keys(decoded)[0], "surface");
     assert.deepEqual(decoded.surface, {
       kind: "automation",
-      app: "Chrome",
+      app: "the browser",
       action: "click",
     });
   } finally {

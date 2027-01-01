@@ -72,7 +72,7 @@ test("browser_draw forwards a single draw ExtCommand carrying all points + butto
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "other",
   });
 });

@@ -514,7 +514,8 @@ export interface ImagePayload {
  * Automation-run surface member. Rides in-band as the RESERVED FIRST member of
  * every tool result's JSON object so a host UI can coalesce consecutive
  * browser/desktop automation tool calls into one human-readable "automation
- * run" bubble ("Working in Chrome · Clicking…"). The
+ * run" bubble ("Working in the browser · Clicking…"). The app name is
+ * generic because a result does not say which browser or brand ran it. The
  * contract is server-name-agnostic: a server opts in purely by emitting this
  * member. The Claude Agent SDK drops result-level `_meta`/`structuredContent`,
  * so the result's text content is the ONLY channel that survives — hence
@@ -529,7 +530,7 @@ export interface ImagePayload {
  */
 interface AutomationSurface {
   kind: "automation";
-  app: "Chrome";
+  app: "the browser";
   action: SurfaceAction;
   /** Absolute path of a screenshot this call wrote to disk; omitted otherwise. */
   screenshot?: string;
@@ -549,7 +550,7 @@ function buildSurface(
   action: SurfaceAction,
   screenshot: string | undefined,
 ): AutomationSurface {
-  const surface: AutomationSurface = { kind: "automation", app: "Chrome", action };
+  const surface: AutomationSurface = { kind: "automation", app: "the browser", action };
   if (screenshot) surface.screenshot = screenshot;
   return surface;
 }

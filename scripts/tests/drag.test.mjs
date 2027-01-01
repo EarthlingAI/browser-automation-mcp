@@ -78,7 +78,7 @@ test("drag forwards a single drag ExtCommand carrying ref/targetRef/mechanism", 
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "click",
   });
 });

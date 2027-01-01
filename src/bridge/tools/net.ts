@@ -2,7 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTool, ToolContext } from "../registry";
 import { BrowserChoice, CookieRecord, FetchResult } from "../../protocol";
-import { DEFAULT_BROWSER_ENV, DefaultBrowser } from "../meta";
+import { AgentBrowserChoice, DEFAULT_BROWSER_ENV, DefaultBrowser, wireBrowser } from "../meta";
 import {
   downloadSaveToPathSchema,
   resolveDownloadSavePath,
@@ -36,10 +36,10 @@ function dataBrowserSchema(defaultBrowser: DefaultBrowser) {
       ? `Omit for the default, "auto".`
       : `Omit for the default here, "${defaultBrowser}".`;
   return z
-    .enum(["auto", "chrome", "engine"])
+    .enum(["auto", "user", "engine"])
     .optional()
     .describe(
-      `Which browser's cookies and network this uses. "chrome" = the user's own Chrome; "engine" = the host application's browser. A named browser is used with no fallback: if it is not connected the call fails and nothing is sent elsewhere. "auto" = the engine browser when you hold an engine tab of that host, else chrome when connected, else the engine browser. ${omitted}`,
+      `Which browser's cookies and network this uses. "user" = the user's own browser; "engine" = the host application's browser. A named browser is used with no fallback: if it is not connected the call fails and nothing is sent elsewhere. "auto" = the engine browser when you hold an engine tab of that host, else the user's browser when connected, else the engine browser. ${omitted}`,
     );
 }
 
@@ -47,12 +47,12 @@ function dataBrowserSchema(defaultBrowser: DefaultBrowser) {
  * Where a data read goes: the call's own `browser` wins, else this server's
  * default. "auto" is left off the wire, so any daemon serves it unchanged.
  */
-function pinFor(browser: BrowserChoice | undefined, defaultBrowser: DefaultBrowser): { browser?: BrowserChoice } {
+function pinFor(browser: AgentBrowserChoice | undefined, defaultBrowser: DefaultBrowser): { browser?: BrowserChoice } {
   const chosen = browser ?? defaultBrowser;
-  return chosen === "auto" ? {} : { browser: chosen };
+  return chosen === "auto" ? {} : { browser: wireBrowser(chosen) };
 }
 
-/** Defaulted to the user's Chrome by this server's setting and Chrome is down: say so plainly. */
+/** Defaulted to the user's browser by this server's setting and it is down: say so plainly. */
 async function sendData(
   ctx: ToolContext,
   req: Parameters<ToolContext["daemon"]["send"]>[0],
@@ -62,9 +62,9 @@ async function sendData(
   try {
     return await ctx.daemon.send(req);
   } catch (err: any) {
-    if (!named && defaultBrowser === "chrome" && err?.kind === "extension_disconnected") {
+    if (!named && defaultBrowser === "user" && err?.kind === "extension_disconnected") {
       const e: any = new Error(
-        `The user's Chrome is not connected, and this server is set to use it when a call names no browser (${DEFAULT_BROWSER_ENV}=chrome), so nothing was sent. Ask the user to open Chrome, or pass browser:"engine" to use the engine browser.`,
+        `The user's browser is not connected, and this server is set to use it when a call names no browser (${DEFAULT_BROWSER_ENV}=user), so nothing was sent. Ask the user to open their browser, or pass browser:"engine" to use the engine browser.`,
       );
       e.kind = err.kind;
       e.recovery = err.recovery;
@@ -110,7 +110,7 @@ export function registerNetTools(
       "Large bodies: without save_to_path the inline body is cut to max_inline_bytes (truncated:true). With save_to_path " +
       "the body is written to disk (fetchedTo) up to a 25 MB hard ceiling — a body past that is itself capped (truncated:true), " +
       "and the inline copy becomes a preview cut to max_inline_bytes (previewTruncated:true). Binary responses return bodyBase64. " +
-      "Engine browser: only for the origins of engine tabs you hold (else not_agent_origin); a redirect to another origin is refused. Under auto, a host whose engine tab you hold is fetched in the engine browser; pass browser:\"chrome\" to use the user's Chrome for it.",
+      "Engine browser: only for the origins of engine tabs you hold (else not_agent_origin); a redirect to another origin is refused. Under auto, a host whose engine tab you hold is fetched in the engine browser; pass browser:\"user\" to use the user's browser for it.",
     annotations: {
       // A fetch can mutate server state (POST/PUT/DELETE) — not read-only, and
       // an arbitrary URL is open-world. Not idempotent (a POST repeats side effects).
@@ -244,7 +244,7 @@ export function registerNetTools(
       "that URL) or `domain` (all cookies for the domain); optionally `name` to filter. Returns session + persistent " +
       "cookies with {name, value, domain, path, secure, httpOnly, sameSite, session, expirationDate?}. " +
       "Read-only. CHIPS partitioned cookies are not returned (the default unpartitioned jar only). " +
-      "Engine browser: only cookies for the engine tabs you hold (else not_agent_origin). Under auto, a host whose engine tab you hold is read in the engine browser; pass browser:\"chrome\" to read the user's Chrome cookies for it.",
+      "Engine browser: only cookies for the engine tabs you hold (else not_agent_origin). Under auto, a host whose engine tab you hold is read in the engine browser; pass browser:\"user\" to read the user's browser's cookies for it.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,

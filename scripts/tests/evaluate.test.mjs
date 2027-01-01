@@ -75,7 +75,7 @@ test("browser_evaluate returns a string as a string, not a char-indexed object",
   assert.deepEqual(Object.keys(decoded), ["surface", "result"]);
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "other",
   });
   // The string must round-trip as a string under the `result` key.
@@ -101,6 +101,6 @@ test("browser_evaluate returns a string as a string, not a char-indexed object",
   // has a deterministic shape.
   assert.equal(
     envelope.content[0].text,
-    '{"surface":{"kind":"automation","app":"Chrome","action":"other"},"result":"https://chatgpt.com/c/6a05538f-1234-5678-9abc-def012345678"}',
+    '{"surface":{"kind":"automation","app":"the browser","action":"other"},"result":"https://chatgpt.com/c/6a05538f-1234-5678-9abc-def012345678"}',
   );
 });

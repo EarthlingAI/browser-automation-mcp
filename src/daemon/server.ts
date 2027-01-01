@@ -66,12 +66,14 @@ import {
 /**
  * Recovery hint surfaced when the WebSocket between the daemon and the MV3
  * extension is not open at call time. The actionable user-side fix is always
- * the same: reload the unpacked extension at chrome://extensions. The agent
- * cannot programmatically fix this from inside the MCP — the message is for
- * the user via the agent's error surfacing.
+ * the same: reload the unpacked extension on the browser's extensions page.
+ * Nothing is connected when this is sent, so the browser's brand is unknown
+ * and the hint names both common pages. The agent cannot programmatically fix
+ * this from inside the MCP — the message is for the user via the agent's
+ * error surfacing.
  */
 const EXT_DISCONNECT_RECOVERY_HINT =
-  "extension not connected — reload the Browser Automation Bridge extension at chrome://extensions";
+  "extension not connected — reload the Browser Automation Bridge extension on the extensions page of the user's browser (chrome://extensions, or edge://extensions in Edge)";
 
 /** Same shape for an engine browser: the engine owns its lifecycle, not the user. */
 const ENGINE_DISCONNECT_RECOVERY_HINT =
@@ -1016,7 +1018,7 @@ export async function startDaemon(runtimeDir: string): Promise<void> {
         const engine = r.key !== CHROME_KEY;
         if (engine && req.incognito)
           throw new Error(
-            "the engine browser has no incognito mode — open the tab without incognito, or use browser:\"chrome\"",
+            "the engine browser has no incognito mode — open the tab without incognito, or open it in the user's own browser",
           );
         const tab = (await sendExt(
           {

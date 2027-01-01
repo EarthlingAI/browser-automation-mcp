@@ -293,7 +293,7 @@ test("replaySnapshot error path preserves structured fields (kind/recovery/hint/
   session.lastLeasedTab = 99;
   const error = Object.assign(new Error("extension not connected"), {
     kind: "extension_disconnected",
-    recovery: "reload the Browser Automation Bridge extension at chrome://extensions",
+    recovery: "reload the Browser Automation Bridge extension on the extensions page of the user's browser",
     hint: "service worker idle-died",
     leasedBy: "agent-a",
     since: "2026-05-17T12:00:00Z",
@@ -319,7 +319,7 @@ test("replaySnapshot error path preserves structured fields (kind/recovery/hint/
   const stub = await replaySnapshot(ctx);
   assert.equal(stub.error, "extension not connected");
   assert.equal(stub.kind, "extension_disconnected");
-  assert.match(stub.recovery, /chrome:\/\/extensions/);
+  assert.match(stub.recovery, /extensions page/);
   assert.equal(stub.hint, "service worker idle-died");
   assert.equal(stub.leasedBy, "agent-a");
   assert.equal(stub.since, "2026-05-17T12:00:00Z");

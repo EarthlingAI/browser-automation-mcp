@@ -46,8 +46,11 @@ test("results are reduced by what the call was about", () => {
   const leasedBy = { sessionId: "s", since: 1 };
   assert.deepEqual(
     reduceResult({ type: "list_tabs" }, [{ ...own, windowId: 1, active: true, browser: "chrome", leasedBy, pendingUrl: "https://x.test/hunter" }]),
-    [{ id: 9, page: "web", windowId: 1, active: true, incognito: false, browser: "chrome", leasedBy }],
+    [{ id: 9, page: "web", windowId: 1, active: true, incognito: false, browser: "user", leasedBy }],
   );
+  // The daemon's key for the user's browser never reaches an agent, whichever request returned it.
+  assert.deepEqual(reduceResult({ type: "switch_tab", tabId: 9 }, { id: 9, browser: "chrome" }), { id: 9, browser: "user" });
+  assert.deepEqual(reduceResult({ type: "switch_tab", tabId: 9 }, { id: 9, browser: "engine" }), { id: 9, browser: "engine" });
   // A page's own data is never rewritten, whatever it is shaped like.
   const evaluated = { previousActiveTab, url: own.url };
   assert.equal(reduceResult({ type: "exec", tabId: 9, command: { kind: "evaluate", expression: "x" } }, evaluated), evaluated);

@@ -96,7 +96,7 @@ test("browser_click_xy's result envelope leads with the surface member (action:c
   assert.deepEqual(Object.keys(decoded)[0], "surface", "surface must be the first key");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "click",
   });
 });

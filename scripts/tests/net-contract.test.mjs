@@ -266,7 +266,7 @@ test("fetch: result envelope leads with surface (action:other)", async () => {
   const res = await callbacks.get("browser_fetch")(fetchArgs());
   const decoded = parse(res);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
-  assert.deepEqual(decoded.surface, { kind: "automation", app: "Chrome", action: "other" });
+  assert.deepEqual(decoded.surface, { kind: "automation", app: "the browser", action: "other" });
 });
 
 test("cookies: result envelope leads with surface (action:other)", async () => {
@@ -274,7 +274,7 @@ test("cookies: result envelope leads with surface (action:other)", async () => {
   const res = await callbacks.get("browser_cookies")({ domain: "e.test" });
   const decoded = parse(res);
   assert.deepEqual(Object.keys(decoded)[0], "surface");
-  assert.deepEqual(decoded.surface, { kind: "automation", app: "Chrome", action: "other" });
+  assert.deepEqual(decoded.surface, { kind: "automation", app: "the browser", action: "other" });
 });
 
 test("cookies: the url|domain validation error envelope also leads with surface (action:other)", async () => {

@@ -618,7 +618,9 @@ test("pre-version takeover: a listener without --daemon is left alone, endpoint 
 test("server instructions mention the two browsers only with a host browser identity", () => {
   assert.equal(serverInstructions(false), SERVER_INSTRUCTIONS);
   assert.doesNotMatch(SERVER_INSTRUCTIONS, /engine/);
-  assert.match(serverInstructions(true), /Two browsers: "chrome"/);
+  assert.match(serverInstructions(true), /Two browsers: "user"/);
+  // The daemon's key for the user's browser is never an agent-facing name.
+  assert.doesNotMatch(serverInstructions(true), /"chrome"/);
 });
 
 // ─── host browser wake (BROWSER_AUTOMATION_MCP_HOST_WAKE_URL) ────────
@@ -709,15 +711,15 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     );
     assert.equal(posts.get("wake-none"), undefined);
     const listed = await c.send({ type: "list_tabs" });
-    assert.deepEqual(listed.map((x) => x.browser), ["chrome"]);
+    assert.deepEqual(listed.map((x) => x.browser), ["user"]);
   });
 
   await t.test("an explicit engine call wakes the host browser, waits until it is confirmed, then succeeds", async () => {
     const log = [];
     behaviour.set("wake-go", startsBrowser("wake-go", { confirmAfterMs: 300, log }));
     const c = await client("wake-go", { hostWakeUrl: wakeUrl("wake-go") });
-    // Default list: chrome only, no wake.
-    assert.deepEqual((await c.send({ type: "list_tabs" })).map((x) => x.browser), ["chrome"]);
+    // Default list: the user's browser only, no wake.
+    assert.deepEqual((await c.send({ type: "list_tabs" })).map((x) => x.browser), ["user"]);
     assert.equal(posts.get("wake-go"), undefined);
     const opened = await c.send({ type: "open_tab", url: "https://a.test/", browser: "engine" });
     assert.equal(opened.browser, "engine");
@@ -733,7 +735,7 @@ test("live daemon: the host browser is woken on demand, waited for, and failures
     behaviour.set("wake-show", startsBrowser("wake-show"));
     const c = await client("wake-show", { hostWakeUrl: wakeUrl("wake-show") });
     // auto without show stays on the connected Chrome and wakes nothing.
-    assert.equal((await c.send({ type: "open_tab", url: "https://a.test/", browser: "auto" })).browser, "chrome");
+    assert.equal((await c.send({ type: "open_tab", url: "https://a.test/", browser: "auto" })).browser, "user");
     assert.equal(posts.get("wake-show"), undefined);
     const shown = await c.send({ type: "open_tab", url: "https://a.test/", browser: "auto", show: true });
     assert.equal(shown.browser, "engine");
@@ -1285,20 +1287,22 @@ test("live daemon: a call that finds a browser just dropped waits for its reconn
 
 // ─── default browser (BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER) ────────
 
-test("default browser: auto, chrome or engine; anything else fails plainly at startup; tool text says the default", async () => {
+test("default browser: auto, user or engine; anything else fails plainly at startup; tool text says the default", async () => {
   const { parseDefaultBrowser, registerTabTools, serverInstructions } = await import("../../dist/test-exports.mjs");
   assert.equal(parseDefaultBrowser(undefined, "a"), "auto");
   assert.equal(parseDefaultBrowser("", "a"), "auto");
-  assert.equal(parseDefaultBrowser(" Chrome ", undefined), "chrome");
+  assert.equal(parseDefaultBrowser(" User ", undefined), "user");
   assert.equal(parseDefaultBrowser("engine", "a"), "engine");
   assert.throws(
     () => parseDefaultBrowser("firefox", "a"),
-    /^Error: BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER="firefox" is not valid; use auto, chrome or engine$/,
+    /^Error: BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER="firefox" is not valid; use auto, user or engine$/,
   );
+  // The daemon's key is not a setting value: the user's browser is named by whose it is.
+  assert.throws(() => parseDefaultBrowser("chrome", "a"), /is not valid; use auto, user or engine$/);
   assert.throws(() => parseDefaultBrowser("engine", undefined), /needs BROWSER_AUTOMATION_MCP_HOST_BROWSER_ID/);
-  assert.match(serverInstructions(true), /default auto: chrome when connected/);
+  assert.match(serverInstructions(true), /default auto: the user's browser when connected/);
   assert.match(serverInstructions(true, "engine"), /\(default here: engine\)/);
-  assert.match(serverInstructions(true, "chrome"), /default here: chrome — the user's Chrome; if it is not connected the call fails/);
+  assert.match(serverInstructions(true, "user"), /default here: user — the user's own browser; if it is not connected the call fails/);
 
   // The open_tab handler: an omitted browser takes the default; the call's own wins.
   const make = (defaultBrowser, fail) => {
@@ -1322,23 +1326,26 @@ test("default browser: auto, chrome or engine; anything else fails plainly at st
     return { open: tools.get("browser_open_tab"), sent };
   };
   const text = (res) => JSON.parse(res.content.at(-1).text);
-  for (const [def, want] of [["auto", "auto"], ["chrome", "chrome"], ["engine", "engine"]]) {
+  // An agent says "user"; the daemon is sent its own key for that browser, "chrome".
+  for (const [def, want] of [["auto", "auto"], ["user", "chrome"], ["engine", "engine"]]) {
     const { open, sent } = make(def);
     await open.handler({ url: "https://a.test/" });
     assert.equal(sent[0].browser, want, `default ${def}`);
-    await open.handler({ url: "https://a.test/", browser: "chrome" });
+    await open.handler({ url: "https://a.test/", browser: "user" });
     assert.equal(sent[1].browser, "chrome", "the call's own browser wins");
   }
   const desc = (def) => make(def).open.def.inputSchema.browser.description;
   assert.match(desc("auto"), /Omit for the default, "auto"/);
   assert.match(desc("engine"), /Omit for the default here, "engine"/);
-  assert.match(desc("chrome"), /Omit for the default here, "chrome" \(if the user's Chrome is not connected the call fails/);
-  // Default chrome with Chrome down: a plain error naming the setting; never the engine browser.
-  const { open, sent } = make("chrome", true);
+  assert.match(desc("user"), /Omit for the default here, "user" \(if the user's browser is not connected the call fails/);
+  assert.doesNotMatch(desc("auto"), /"chrome"/);
+  assert.deepEqual(make("auto").open.def.inputSchema.browser.unwrap().options, ["auto", "user", "engine"]);
+  // Default user with the user's browser down: a plain error naming the setting; never the engine browser.
+  const { open, sent } = make("user", true);
   const res = await open.handler({ url: "https://a.test/" });
   assert.equal(res.isError, true);
-  assert.match(text(res).error, /The user's Chrome is not connected, and this server is set to open tabs there .*BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER=chrome/);
-  assert.deepEqual(sent.map((r) => r.browser), ["chrome"], "tried Chrome only");
+  assert.match(text(res).error, /The user's browser is not connected, and this server is set to open tabs there .*BROWSER_AUTOMATION_MCP_DEFAULT_BROWSER=user/);
+  assert.deepEqual(sent.map((r) => r.browser), ["chrome"], "tried the user's browser only");
 });
 
 // ─── wake joiners ────────────────────────────────────────────────────
@@ -1495,22 +1502,24 @@ test("fetch/cookies tools: the call's browser wins, else the server default; aut
     registerNetTools(server, { daemon, session: {} }, { defaultBrowser });
     return { fetch: tools.get("browser_fetch"), cookies: tools.get("browser_cookies"), sent };
   };
-  for (const [def, want] of [["auto", undefined], ["chrome", "chrome"], ["engine", "engine"]]) {
+  // An agent says "user"; the daemon is sent its own key for that browser, "chrome".
+  for (const [def, want] of [["auto", undefined], ["user", "chrome"], ["engine", "engine"]]) {
     const { fetch, cookies, sent } = make(def);
     await fetch.handler({ url: "https://a.test/", save_to_path: false });
     await cookies.handler({ url: "https://a.test/" });
     assert.deepEqual(sent.map((r) => r.browser), [want, want], `default ${def}`);
     assert.ok(sent.every((r) => def !== "auto" || !("browser" in r)), "auto is not sent");
-    await fetch.handler({ url: "https://a.test/", save_to_path: false, browser: "chrome" });
-    await cookies.handler({ url: "https://a.test/", browser: "chrome" });
+    await fetch.handler({ url: "https://a.test/", save_to_path: false, browser: "user" });
+    await cookies.handler({ url: "https://a.test/", browser: "user" });
     assert.deepEqual(sent.slice(2).map((r) => r.browser), ["chrome", "chrome"], "the call's own browser wins");
   }
   const desc = (def) => make(def).fetch.def.inputSchema.browser.description;
   assert.match(desc("auto"), /no fallback/);
   assert.match(desc("auto"), /Omit for the default, "auto"/);
-  assert.match(desc("chrome"), /Omit for the default here, "chrome"/);
-  // Default chrome with Chrome down: a plain error naming the setting.
-  const down = make("chrome", true);
+  assert.match(desc("user"), /Omit for the default here, "user"/);
+  assert.doesNotMatch(desc("auto"), /"chrome"/);
+  // Default user with the user's browser down: a plain error naming the setting.
+  const down = make("user", true);
   const res = await down.fetch.handler({ url: "https://a.test/", save_to_path: false });
   assert.equal(res.isError, true);
   assert.match(JSON.parse(res.content.at(-1).text).error, /this server is set to use it when a call names no browser/);

@@ -51,7 +51,7 @@ test("resize forwards a resize ExtCommand to the explicit tabId", async () => {
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "tab",
   });
 });

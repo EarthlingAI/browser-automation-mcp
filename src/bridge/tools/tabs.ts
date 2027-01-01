@@ -11,36 +11,37 @@ import { TabInfo } from "../../protocol";
 import { TAB_ID_STRIDE } from "../../daemon/browsers";
 import { coerceBoolean, tabIdSchema } from "./coerce";
 import { HOST_BROWSER_START_LIMIT_MS } from "../wake";
-import { DEFAULT_BROWSER_ENV, DefaultBrowser } from "../meta";
+import { DEFAULT_BROWSER_ENV, DefaultBrowser, wireBrowser } from "../meta";
 
+const USER_DESC = `"user" = the user's own browser (Chrome, Edge or another with the extension)`;
 const ENGINE_DESC =
   '"engine" = a browser run by the host application that embeds this server; its pages are shared with the user, who may be using them';
 
 /** `browser` for browser_open_tab; omitted = this server's default browser. */
 function openBrowserSchema(defaultBrowser: DefaultBrowser) {
-  const auto = `"auto" = chrome when the user's extension is connected, else the engine browser`;
+  const auto = `"auto" = the user's browser when its extension is connected, else the engine browser`;
   const omitted =
-    defaultBrowser === "chrome"
-      ? `Omit for the default here, "chrome" (if the user's Chrome is not connected the call fails; nothing is opened in the engine browser).`
+    defaultBrowser === "user"
+      ? `Omit for the default here, "user" (if the user's browser is not connected the call fails; nothing is opened in the engine browser).`
       : defaultBrowser === "engine"
         ? `Omit for the default here, "engine".`
         : `Omit for the default, "auto".`;
   return z
-    .enum(["auto", "chrome", "engine"])
+    .enum(["auto", "user", "engine"])
     .optional()
-    .describe(`"chrome" = the user's own Chrome; ${ENGINE_DESC}. ${auto}. ${omitted}`);
+    .describe(`${USER_DESC}; ${ENGINE_DESC}. ${auto}. ${omitted}`);
 }
 
 const listBrowserSchema = z
-  .enum(["chrome", "engine"])
+  .enum(["user", "engine"])
   .optional()
   .describe(
-    `Narrow to one browser. Omit to list every browser you can reach. "chrome" = the user's own Chrome; ${ENGINE_DESC}.`,
+    `Narrow to one browser. Omit to list every browser you can reach. ${USER_DESC}; ${ENGINE_DESC}.`,
   );
 
 const leasedTabIdSchema = tabIdSchema.describe("Tab id. Omit to use the current leased tab.");
 
-/** Engine-browser tab ids are offset by the daemon; chrome ids are not. */
+/** Engine-browser tab ids are offset by the daemon; the user's browser's are not. */
 function isEngineTab(tabId: number | undefined): boolean {
   return tabId !== undefined && tabId >= TAB_ID_STRIDE;
 }
@@ -58,7 +59,7 @@ export function registerTabTools(
     action: "tab",
     title: "List browser tabs",
     description:
-      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, page, windowId, active, incognito, browser, and leasedBy. So that no tab's sign-in codes or tokens reach you, titles and addresses are left out: page is only the kind (web, browser, extension, file or other). Find a tab with `query`, e.g. a site name: it matches the full address and title, and the ids returned are the tabs that match. To read one, claim it and snapshot it. A windowId belongs to its tab's browser: to choose a Chrome window for browser_open_tab, take it from a tab whose browser is \"chrome\" (or list with browser:\"chrome\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
+      "List open tabs in every browser you can reach (or one, with `browser`). Returns id, page, windowId, active, incognito, browser, and leasedBy. So that no tab's sign-in codes or tokens reach you, titles and addresses are left out: page is only the kind (web, browser, extension, file or other). Find a tab with `query`, e.g. a site name: it matches the full address and title, and the ids returned are the tabs that match. To read one, claim it and snapshot it. A windowId belongs to its tab's browser: to choose a window of the user's browser for browser_open_tab, take it from a tab whose browser is \"user\" (or list with browser:\"user\"). In the engine browser only the pages you may use are listed. Lease-free; changes no page. " +
       `With browser:"engine", when the engine browser is not running the host application may start it first and the call waits until it is ready — up to ${HOST_BROWSER_START_LIMIT_MS / 1000} s; without \`browser\` nothing is started and only connected browsers are listed.`,
     annotations: {
       readOnlyHint: true,
@@ -77,7 +78,7 @@ export function registerTabTools(
       const tabs = (await ctx.daemon.send({
         type: "list_tabs",
         query,
-        ...(browser ? { browser } : {}),
+        ...(browser ? { browser: wireBrowser(browser) } : {}),
       })) as TabInfo[];
       // Annotate each tab with byCurrentSession for direct lease-ownership checks
       // without parsing the agentLabel string.
@@ -120,7 +121,7 @@ export function registerTabTools(
         .int()
         .optional()
         .describe(
-          "Open into this Chrome window (the windowId of a tab browser_list_tabs lists with browser \"chrome\"; the engine browser has no windows to choose). Omit for the current/focused window — the default that suits almost every call.",
+          "Open into this window of the user's browser (the windowId of a tab browser_list_tabs lists with browser \"user\"; the engine browser has no windows to choose). Omit for the current/focused window — the default that suits almost every call.",
         ),
       incognito: z
         .preprocess(coerceBoolean, z.boolean().default(false))
@@ -131,7 +132,7 @@ export function registerTabTools(
       show: z
         .preprocess(coerceBoolean, z.boolean().default(false))
         .describe(
-          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. Chrome: opens it as the active tab (same as background:false). With browser at auto, show:true opens it in the engine browser when you have one and it is connected or the host application starts it on demand, else in Chrome.",
+          "Show the page to the user. Engine browser: shown to the user in the host application's viewer without taking focus. User's browser: opens it as the active tab (same as background:false). With browser at auto, show:true opens it in the engine browser when you have one and it is connected or the host application starts it on demand, else in the user's browser.",
         ),
     },
     handler: async ({ url, background, windowId, incognito, browser, show }) => {
@@ -144,15 +145,15 @@ export function registerTabTools(
           background,
           windowId,
           incognito,
-          browser: chosen,
+          browser: wireBrowser(chosen),
           ...(show ? { show: true } : {}),
         })) as TabInfo & { navigated?: boolean; settledAt?: number };
       } catch (err: any) {
-        // Defaulted to the user's Chrome by this server's setting: say so
+        // Defaulted to the user's browser by this server's setting: say so
         // plainly. The engine browser is never woken or used instead.
-        if (!browser && defaultBrowser === "chrome" && err?.kind === "extension_disconnected") {
+        if (!browser && defaultBrowser === "user" && err?.kind === "extension_disconnected") {
           const e: any = new Error(
-            `The user's Chrome is not connected, and this server is set to open tabs there when a call names no browser (${DEFAULT_BROWSER_ENV}=chrome), so nothing was opened. Ask the user to open Chrome, or pass browser:"engine" to use the engine browser.`,
+            `The user's browser is not connected, and this server is set to open tabs there when a call names no browser (${DEFAULT_BROWSER_ENV}=user), so nothing was opened. Ask the user to open their browser, or pass browser:"engine" to use the engine browser.`,
           );
           e.kind = err.kind;
           e.recovery = err.recovery;
@@ -273,10 +274,10 @@ export function registerTabTools(
     title: "Set tab visibility level (render / focus)",
     description:
       "Set the visibility level of the leased tab along an ordered spectrum. " +
-      '"background" — drop focus-emulation; the tab returns to Chrome\'s natural background throttling (~0fps requestAnimationFrame). ' +
+      '"background" — drop focus-emulation; the tab returns to the browser\'s natural background throttling (~0fps requestAnimationFrame). ' +
       '"render" (default) — enable CDP focus-emulation so a backgrounded canvas SPA (Google Sheets, Figma, Miro) renders as if visible+focused, WITHOUT raising the window or stealing focus. Screenshots and on-screen selection/scroll/menu rendering become faithful; also use it to watch a background auth/OAuth or redirect flow paint faithfully as it runs. This is a rendering/visibility aid, NOT an input precondition — synthetic events and ordinary actions reach the page regardless. ' +
       '"foreground" — the SOLE focus-steal: genuinely raises the browser window and activates the tab, stealing the user\'s focus. Reserve for focus-dependent flows emulation can\'t satisfy: OS file pickers, clipboard-paste permission prompts, drag-and-drop, native :focus-gated UI. Returns previousActiveTab (its id) so you can restore the user\'s prior tab afterward. ' +
-      '"show" — let the user see the page: in the engine browser it is shown to the user in the host application\'s viewer without taking focus; in Chrome it is the same as "foreground". ' +
+      '"show" — let the user see the page: in the engine browser it is shown to the user in the host application\'s viewer without taking focus; in the user\'s browser it is the same as "foreground". ' +
       'Most canvas/rendering needs are met by "render" — only escalate to "foreground" when a native focus gate truly requires it.',
     annotations: {
       readOnlyHint: false,
@@ -292,7 +293,7 @@ export function registerTabTools(
           'Ordered visibility level. "background" = drop focus-emulation (natural throttling); ' +
             '"render" (default) = focus-emulation on (faithful rendering, no window raise, no focus theft); ' +
             '"foreground" = raise the window and steal focus (the only level that does); ' +
-            '"show" = engine browser: shown to the user in the host application\'s viewer without taking focus; Chrome: same as "foreground".',
+            '"show" = engine browser: shown to the user in the host application\'s viewer without taking focus; user\'s browser: same as "foreground".',
         ),
       tabId: leasedTabIdSchema,
     },

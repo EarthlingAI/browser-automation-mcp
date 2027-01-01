@@ -94,7 +94,7 @@ test("fill_form issues type/select_option/click ExtCommands in order", async () 
   assert.deepEqual(Object.keys(payload)[0], "surface");
   assert.deepEqual(payload.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "type",
   });
 });

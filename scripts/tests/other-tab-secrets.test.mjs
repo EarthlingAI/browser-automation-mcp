@@ -240,7 +240,7 @@ test("listing tabs shows no secret from any tab, and tabs stay findable", async 
   const all = await call("browser_list_tabs");
   assert.equal(all.count, 12);
   const by = (id) => all.items.find((x) => x.id === id);
-  assert.deepEqual(by(MAIL), { id: MAIL, page: "web", windowId: 1, active: true, incognito: false, browser: "chrome" });
+  assert.deepEqual(by(MAIL), { id: MAIL, page: "web", windowId: 1, active: true, incognito: false, browser: "user" });
   assert.equal(by(CUSTOM).page, "other");
   for (const id of [OAUTH, WORDS, INTRANET, DOMAIN, OFFICE, PORT]) assert.equal(by(id).page, "web");
   // The filter still matches the whole address and title.
@@ -297,7 +297,7 @@ test("a refused action does not describe the tab it was refused on", async (t) =
     assert.equal(r.isError, true);
     assert.equal(r.error, "lease_required");
     assert.match(r.hint, /browser_switch_tab/);
-    assert.deepEqual(r.surface, { kind: "automation", app: "Chrome", action: "snapshot" });
+    assert.deepEqual(r.surface, { kind: "automation", app: "the browser", action: "snapshot" });
   }
 });
 

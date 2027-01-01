@@ -154,7 +154,7 @@ test("toolResult: surface is the reserved FIRST key of an object payload", () =>
   const env = toolResult({ clicked: true, extra: 1 }, undefined, undefined, undefined, "click");
   const decoded = parseText(env);
   assert.deepEqual(Object.keys(decoded), ["surface", "clicked", "extra"]);
-  assert.deepEqual(decoded.surface, { kind: "automation", app: "Chrome", action: "click" });
+  assert.deepEqual(decoded.surface, { kind: "automation", app: "the browser", action: "click" });
 });
 
 test("toolResult: a primitive result wraps under `result` AFTER the surface member", () => {
@@ -207,7 +207,7 @@ test("toolError: surface member leads the error envelope too, alongside structur
   assert.deepEqual(Object.keys(decoded), ["surface", "error", "kind"]);
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "click",
   });
 });

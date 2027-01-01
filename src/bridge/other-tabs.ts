@@ -11,7 +11,8 @@
  * older daemon or extension that still sends full details is covered too.
  */
 
-import { BridgeRequest, DistributiveOmit, TabEnvState, TabInfo } from "../protocol";
+import { BridgeRequest, BrowserKind, DistributiveOmit, TabEnvState, TabInfo } from "../protocol";
+import { agentTab } from "./meta";
 
 /** What sort of page a tab shows, told by its address scheme alone. */
 export type PageKind = "web" | "browser" | "extension" | "file" | "other";
@@ -32,15 +33,21 @@ export function pageKind(url: unknown): PageKind {
 
 type Req = DistributiveOmit<BridgeRequest, "id">;
 
-/** A daemon result with any other tab's details reduced. */
+/**
+ * A daemon result with any other tab's details reduced, and with the browser
+ * it names given the name agents use (meta.ts agentTab). Doing that here
+ * covers every result that carries `browser`, whichever request returned it.
+ */
 export function reduceResult(req: Req, result: unknown): unknown {
-  if (req.type === "list_tabs" && Array.isArray(result)) return result.map(reduceListedTab);
+  if (req.type === "list_tabs" && Array.isArray(result)) return result.map((t) => agentTab(reduceListedTab(t)));
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const named = agentTab(result as { browser?: BrowserKind });
   const reportsPrevious =
     req.type === "open_tab" ||
     req.type === "switch_tab" ||
     (req.type === "exec" && (req.command.kind === "bring_to_front" || req.command.kind === "show_tab"));
-  if (!reportsPrevious || !result || typeof result !== "object") return result;
-  const r = { ...result } as { previousActiveTab?: { id: number } | null; previousActiveTabError?: unknown };
+  if (!reportsPrevious) return named;
+  const r = { ...named } as { previousActiveTab?: { id: number } | null; previousActiveTabError?: unknown };
   // The id is all it takes to give the user their tab back.
   if (r.previousActiveTab) r.previousActiveTab = { id: Number(r.previousActiveTab.id) };
   // Raw text from the browser about a tab that is not this call's.

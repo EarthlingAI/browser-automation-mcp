@@ -325,7 +325,7 @@ export class DaemonClient {
       req.browser === "engine"
     ) {
       const e: any = new Error(
-        "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (for example when the host application or this machine restarts); until then use browser:\"chrome\"",
+        "the engine browser is unavailable: the running browser daemon predates it. It is replaced the next time it restarts (for example when the host application or this machine restarts); until then use browser:\"user\"",
       );
       e.kind = "daemon_outdated";
       throw e;

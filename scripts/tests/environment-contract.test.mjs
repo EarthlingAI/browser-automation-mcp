@@ -334,7 +334,7 @@ test("browser_navigate's result envelope carries surface action:navigate", async
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "navigate",
   });
 });
@@ -372,7 +372,7 @@ test("an error envelope from an exec'd tool still carries surface (daemon-side f
   assert.deepEqual(Object.keys(decoded)[0], "surface");
   assert.deepEqual(decoded.surface, {
     kind: "automation",
-    app: "Chrome",
+    app: "the browser",
     action: "navigate",
   });
   assert.equal("screenshot" in decoded.surface, false, "an errored action wrote no file");
